@@ -1,0 +1,77 @@
+# ===========================================================================
+# Corpus registry.
+#
+# Every corpus the pipeline touches, with its pinned revision and licence.
+# setup/02_verify_data_access.py probes each entry without downloading.
+# data_collection/03 writes the observed counts into the manifest.
+#
+# Revisions are commit SHAs, not branch names. A branch moves; a SHA does not.
+# Report the counts you observe, never the counts a source paper publishes.
+# ===========================================================================
+
+corpora:
+
+  swechat:
+    role: primary
+    kind: huggingface_dataset
+    id: SALT-NLP/SWE-chat
+    revision: f66cca95b14caaa4177f7ed5eaa424608dadcffa
+    licence: ODC-BY-1.0
+    gated: auto                 # requires login and accepting the terms
+    enabled: true
+    observed_sessions: 5851     # counted on download
+    observed_turns: 2692480
+    observed_commits: 14459
+
+  agentnet:
+    role: replication
+    kind: huggingface_dataset
+    id: xlangai/AgentNet
+    revision: d76ee50a63fad81cfdbe576416757d7c2091ed50
+    licence: MIT
+    gated: false
+    enabled: true
+    # Narration is in loose JSONL (1.6 GB); the image archives are never
+    # fetched. Fetched but not analysed in the reported results.
+
+  swebench_experiments:
+    role: comparison
+    kind: git_repo
+    id: https://github.com/SWE-bench/experiments
+    revision: 40f164d5b8f1d249bf95a6df8b74b577fd8e519d
+    licence: none_stated
+    gated: false
+    splits: [verified, lite, multimodal, multilingual, test]
+    enabled: false
+    # Submissions now ship metadata, per-instance results, and evaluation
+    # output, with no reasoning traces in any split. Without traces there is
+    # no stated plan and no self-report, and there is no join key to SWE-chat.
+
+  gui_odyssey:
+    role: replication
+    kind: huggingface_dataset
+    id: OpenGVLab/GUI-Odyssey
+    revision: 71e0e7e2d169c642e7a99c264d82ffecadf67889
+    licence: CC-BY-4.0
+    gated: false
+    enabled: false
+    # Records the instruction given to the agent plus coordinate actions.
+    # No agent-authored prose, so it cannot support the measures here.
+
+  webarena:
+    role: human_baseline
+    kind: git_repo
+    id: https://github.com/web-arena-x/webarena
+    revision: dce04686a56253aefba7b18a4fa0937cf1dc987b
+    licence: Apache-2.0
+    gated: false
+    enabled: true
+
+  visualwebarena:
+    role: human_baseline
+    kind: git_repo
+    id: https://github.com/web-arena-x/visualwebarena
+    revision: 89f5af29305c3d1e9f97ce4421462060a70c9a03
+    licence: MIT
+    gated: false
+    enabled: true

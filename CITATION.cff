@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: >-
+  Plans They Abandon, Reports They Author: The Narrative Layer of
+  Autonomous Agents (analysis code)
+message: "Anonymised for review. Citation details will be added on acceptance."
+type: software
+authors:
+  - name: "Anonymous Author(s)"
+license: MIT
+version: 1.0.0
+keywords:
+  - human-computer interaction
+  - autonomous agents
+  - self-report
+  - transparency
+  - trust calibration
+  - situated action
+abstract: >-
+  Analysis pipeline for a study of the narrative layer of autonomous coding
+  agents: the plans they state, the reports they author, and how both relate
+  to the tool calls they execute. Measures omission, recoverability, and
+  narrative repair on a public corpus of real developer sessions. No human
+  participants.

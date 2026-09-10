@@ -1,0 +1,38 @@
+# ===========================================================================
+# narrative-layer-agents :: .gitignore
+# Only code, configs, prompts, the codebook, and final outputs are versioned.
+# ===========================================================================
+
+# --- data and logs are never committed -------------------------------------
+data/
+logs/
+*.parquet
+
+# --- secrets ---------------------------------------------------------------
+.env
+.env.local
+*.pem
+*.key
+.hf_token
+
+# --- python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+
+# --- os / editor -----------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# --- but keep the directory structure --------------------------------------
+!data/**/.gitkeep
+!logs/.gitkeep
+!**/outputs/**/.gitkeep

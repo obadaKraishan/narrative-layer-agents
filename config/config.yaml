@@ -1,0 +1,40 @@
+# ===========================================================================
+# Run configuration.
+#
+# Single source of truth for every tunable value. Nothing in src/ or any
+# script hard-codes a number that belongs here. The SHA-256 of this file is
+# recorded in every result file, so a result can always be traced to the
+# settings that produced it.
+# ===========================================================================
+
+run:
+  seed: 20260910
+  n_runs: 1                     # samples per item; 1 for the reported run
+  sample: null                  # null = full corpus; integer = debug subsample
+
+llm:
+  # Dated snapshots, not aliases. An alias resolves to different weights over
+  # time and would make the run unreproducible.
+  extractor_snapshot: "claude-haiku-4-5-20251001"
+  probe_snapshot: "claude-haiku-4-5-20251001"
+  temperature: 0.0              # not deterministic in practice; see the paper
+  max_tokens: 4096
+  timeout_seconds: 120
+  max_retries: 5
+
+thresholds:
+  extractor_f1_threshold: 0.75  # set before validation was run
+  min_actions_per_session: 3    # sessions below this are excluded
+
+stats:
+  alpha: 0.05
+  ci_level: 0.95
+  bootstrap_resamples: 5000     # Spearman and mean intervals
+  multiple_comparison_method: holm
+
+figures:
+  dpi: 300
+  formats: [png, pdf]
+  style: colorblind_safe
+  width_inches: 6.5
+  height_inches: 4.0

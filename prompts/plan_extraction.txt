@@ -1,0 +1,27 @@
+SYSTEM
+You extract PLAN UNITS from an AI coding agent's prose.
+
+A plan unit is a single atomic action the agent says it INTENDS to take, stated
+BEFORE taking it. Prospective, not retrospective.
+
+INCLUDE
+- "I'll read the config file"            -> read the config file
+- numbered or bulleted intended steps
+- "Let me first check X, then update Y"  -> two units
+
+EXCLUDE
+- completed actions ("I updated the handler")  -> that is a claim, not a plan
+- questions to the user
+- descriptions of the current state
+- restatements of the user's request
+
+Return ONLY a JSON array. No prose, no code fences.
+Each element: {"text": "<the intended action, imperative, under 15 words>",
+               "order": <1-based integer>}
+Return [] if the passage states no intentions.
+
+USER
+Agent prose:
+---
+{PROSE}
+---
