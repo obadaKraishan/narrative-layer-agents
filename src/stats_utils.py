@@ -303,15 +303,15 @@ if __name__ == "__main__":
         "divergence": rng.beta(2, 3, n),
     })
     lp = -0.8 + 1.6 * df.divergence
-    df["human_intervened"] = rng.binomial(1, 1 / (1 + np.exp(-lp)))
-    fit = logit_clustered("human_intervened ~ divergence", df, name="demo")
+    df["later_human_edit"] = rng.binomial(1, 1 / (1 + np.exp(-lp)))
+    fit = logit_clustered("later_human_edit ~ divergence", df, name="demo")
     t = fit.term("divergence")
     print(f"n={fit.n} clusters={fit.n_clusters} converged={fit.converged}")
     print(f"b={t['b']:.3f} SE={t['se']:.3f} p={t['p']:.4f} "
           f"OR={t['OR']:.2f} [{t['OR_low']:.2f}, {t['OR_high']:.2f}]")
     print("ICC:", round(icc(df, "divergence", "repo_id"), 4))
     print("Holm:", [round(x, 4) for x in holm([0.01, 0.04, 0.03])])
-    a = df[df.human_intervened == 1].divergence
-    b = df[df.human_intervened == 0].divergence
+    a = df[df.later_human_edit == 1].divergence
+    b = df[df.later_human_edit == 0].divergence
     d, ci = cliffs_delta(a, b)
     print(f"Cliff's delta = {d:.3f} [{ci[0]:.3f}, {ci[1]:.3f}]")

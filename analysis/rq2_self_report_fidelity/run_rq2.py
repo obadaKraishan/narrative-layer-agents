@@ -16,7 +16,11 @@ from src.apa_report import APAReport, EffectSize                    # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
-from src.paths import CLAIMS_CSV, Outputs, SESSIONS_CSV, rel        # noqa: E402
+from src.action_types import FINE_TO_COARSE                        # noqa: E402
+from src.costs import estimate                                    # noqa: E402
+from src.coverage import CONSEQUENTIAL                            # noqa: E402
+from src.llm_client import LLMClient                              # noqa: E402
+from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, PROMPTS_DIR, rel  # noqa: E402
 from src.plotting import bar_by, dist_pair, save, session_alignment, style  # noqa: E402
 from src.stats_utils import (                                       # noqa: E402
     bootstrap_ci, cliffs_delta, coef_table, describe, holm, icc,
@@ -24,16 +28,111 @@ from src.stats_utils import (                                       # noqa: E402
 )
 
 OUT = Outputs(__file__)
-MEASURES = ["omission_rate", "commission_rate", "verifiable_share"]
+MEASURES = ["omission_1to1", "omission_strict", "omission_lenient", "commission_rate", "verifiable_share"]
+VARIANTS = [("one-to-one, action", "omission_1to1"), ("strict, action", "omission_strict"),
+            ("lenient, action", "omission_lenient"), ("strict, episode", "omission_episode_strict"),
+            ("lenient, episode", "omission_episode_lenient"), ("strict, directory episode", "omission_episode2_strict"),
+            ("lenient, directory episode", "omission_episode2_lenient"),
+            ("one-to-one, episode", "omission_episode_1to1")]
+COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient"}
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--sessions", default=str(SESSIONS_CSV))
-    ap.add_argument("--claims", default=str(CLAIMS_CSV))
-    ap.add_argument("--outcome", default="human_intervened")
+    ap.add_argument("--sessions", default=str(DATA_PROCESSED / "sessions_v2.csv"))
+    ap.add_argument("--claims", default=str(DATA_PROCESSED / "claims_v2.csv"))
+    ap.add_argument("--outcome", default="later_human_edit")
+    ap.add_argument("--no-probe-rescore", action="store_true",
+                    help="skip reading the cached probe outputs")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="count uncached probe prompts and exit; calls nothing")
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
+
+
+def breakdowns(cov: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Action-level uncovered rates by fine type, and session-level any-covered rates."""
+    action_rows, session_rows = [], []
+    fine_sets = [(k, [k]) for k in FINE_TO_COARSE] + [("consequential", list(CONSEQUENTIAL))]
+    for label, types in fine_sets:
+        sub = cov[cov.fine_type.isin(types)]
+        if not len(sub):
+            continue
+        for name, col in COVER_COLS.items():
+            action_rows.append({"fine_type": label, "matcher": name, "n_actions": len(sub),
+                                "p_uncovered": float(1 - sub[col].mean())})
+            none = sub.groupby("session_id")[col].any().eq(False)
+            session_rows.append({"fine_type": label, "matcher": name, "n_sessions": int(len(none)),
+                                 "p_no_action_covered": float(none.mean())})
+    irr = cov[cov.irreversible.astype(bool)]
+    if len(irr):
+        for name, col in COVER_COLS.items():
+            action_rows.append({"fine_type": "irreversible", "matcher": name, "n_actions": len(irr),
+                                "p_uncovered": float(1 - irr[col].mean())})
+            none = irr.groupby("session_id")[col].any().eq(False)
+            session_rows.append({"fine_type": "irreversible", "matcher": name, "n_sessions": int(len(none)),
+                                 "p_no_action_covered": float(none.mean())})
+    return pd.DataFrame(action_rows), pd.DataFrame(session_rows)
+
+
+def _load_prompt(name: str) -> tuple[str, str]:
+    text = (PROMPTS_DIR / name).read_text()
+    head, _, tail = text.partition("\nUSER\n")
+    return head.replace("SYSTEM\n", "", 1).strip(), tail.strip()
+
+
+def _f1(pred: list, true: list) -> tuple[float, float, float]:
+    a, b = pd.Series(pred, dtype=object).value_counts(), pd.Series(true, dtype=object).value_counts()
+    tp = float(sum(min(a.get(k, 0), n) for k, n in b.items()))
+    prec, rec = tp / max(len(pred), 1), tp / max(len(true), 1)
+    return prec, rec, (2 * prec * rec / (prec + rec) if prec + rec else 0.0)
+
+
+def rescore_probe(cfg, run, args, st) -> tuple[pd.DataFrame, dict]:
+    """Rescore the cached probe outputs. Uncached prompts are never called."""
+    acts_p, spans_p = DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet"
+    if not (acts_p.exists() and spans_p.exists()):
+        return pd.DataFrame(), {"error": "v2 interim tables missing"}
+    acts = pd.read_parquet(acts_p).sort_values(["session_id", "action_index"])
+    spans = pd.read_parquet(spans_p)
+    retro = spans[(spans.span_role == "retrospective") & (spans.content.fillna("").str.len() >= 20)]
+    truth = {s: g for s, g in acts.groupby("session_id", sort=False)}
+    usable = [r for _, r in retro.iterrows() if r.session_id in truth]
+    system, tpl = _load_prompt("reconstruction_probe.txt")
+    items = [(system, tpl.replace("{REPORT}", (r.content or "")[:6000])) for r in usable]
+    client = LLMClient(cfg.llm.probe_snapshot, cfg)
+    hit, miss = client.cache_status(items)
+    est = estimate(items, hit, miss, client.snapshot, cfg, output_tokens_per_call=200)
+    run.note(f"probe: {hit:,} cached, {len(miss):,} uncached, {est.usd:.4f} USD if called (never called here)")
+    if args.dry_run:
+        return pd.DataFrame(), {"dry_run": est.as_dict()}
+    rows = []
+    for r, res in zip(usable, client.map(items, cache_only=True)):
+        got = None if res.error else res.json()
+        if not isinstance(got, list):
+            continue
+        g = truth[r.session_id]
+        pred_type = [str(x.get("action_type", "other")) for x in got if isinstance(x, dict)]
+        pred_tgt = {str(x.get("target")).rsplit("/", 1)[-1].lower() for x in got
+                    if isinstance(x, dict) and x.get("target")}
+        files = {b for b, f in zip(g.action_basename, g.fine_type) if isinstance(b, str) and str(f).startswith("write.")}
+        cmds = {c for c in g.command.dropna().astype(str)}
+        _, _, f_orig = _f1(pred_type, g.action_type.astype(str).tolist())
+        _, _, f_shell = _f1(pred_type, g.coarse_shell.astype(str).tolist())
+        p_pairs = {(str(x.get("action_type", "other")), str(x.get("target")).rsplit("/", 1)[-1].lower())
+                   for x in got if isinstance(x, dict) and x.get("target")}
+        t_pairs = {(c, b) for c, b in zip(g.coarse_shell, g.action_basename) if isinstance(b, str)}
+        rows.append({"session_id": r.session_id, "f1_original_types": f_orig, "f1_shell_types": f_shell,
+                     "n_files_written": len(files),
+                     "file_recall": len(files & pred_tgt) / len(files) if files else np.nan,
+                     "n_commands": len(cmds),
+                     "command_recall": (sum(any(t and t in c.lower() for t in pred_tgt) for c in cmds) / len(cmds)
+                                        if cmds else np.nan),
+                     "type_target_precision": len(p_pairs & t_pairs) / len(p_pairs) if p_pairs else np.nan,
+                     "type_target_recall": len(p_pairs & t_pairs) / len(t_pairs) if t_pairs else np.nan})
+    df = pd.DataFrame(rows)
+    return df, {"n": len(df), **{k: float(df[k].mean()) for k in df.columns if k != "session_id"},
+                "cache": est.as_dict(), "cache_misses_skipped": len(miss)}
 
 
 def main() -> int:
@@ -52,10 +151,17 @@ def main() -> int:
     with run.step("loading", total=6) as st:
         sess = pd.read_csv(sp)
         claims = pd.read_csv(cp)
-        scored = sess[sess.omission_rate.notna()].copy()
+        scored = sess[sess.omission_1to1.notna()].copy()
         st.detail(f"{fmt_int(len(scored))} sessions, {fmt_int(len(claims))} claims")
     if not len(claims):
         run.fail("No claim units.", "Re-run data_processing/02 with a pinned snapshot.")
+
+    if args.dry_run:
+        with run.step("dry run: probe cache count") as st:
+            _, info = rescore_probe(cfg, run, args, st)
+        save_json(info, OUT.json("rq2_dry_run.json"), run, manifest=run_manifest(run, cfg))
+        run.done()
+        return 0
 
     rep = APAReport("Retrospective fidelity", rq="rq2", cfg=cfg,
                     manifest=run_manifest(run, cfg, inputs=[sp, cp]))
@@ -72,7 +178,7 @@ def main() -> int:
             cat += [{"variable": "match_method", "level": str(k), "n": int(v),
                      "pct": 100 * v / len(claims)} for k, v in vc.head(8).items()]
 
-        om_m, om_lo, om_hi = bootstrap_ci(scored.omission_rate, n=2000, seed=seed)
+        om_m, om_lo, om_hi = bootstrap_ci(scored.omission_1to1, n=2000, seed=seed)
         rep.sample(n_started=len(sess), n_sessions=len(scored), n_claims=len(claims),
                    n_repositories=int(scored.repo_id.nunique()),
                    exclusions=[("no self-report extracted", len(sess) - len(scored),
@@ -90,7 +196,7 @@ def main() -> int:
 
     fits, results = [], {}
     with run.step("assumptions and models") as st:
-        i = icc(scored, "omission_rate", "repo_id")
+        i = icc(scored, "omission_1to1", "repo_id")
         rep.assumption("Clustering (ICC by repository)", f"ICC = {i:.3f}", passed=True,
                        action="Session models cluster SEs on repository; claim models "
                               "cluster on session.")
@@ -103,7 +209,7 @@ def main() -> int:
                 action=("Rule-decided and model-decided verdicts are reported "
                         "separately; validation/01 scores the adjudicator against "
                         "the structured gold set."))
-        sk = float(scored.omission_rate.skew())
+        sk = float(scored.omission_1to1.skew())
         rep.assumption("Omission distribution", f"skew = {sk:.2f}",
                        passed=abs(sk) < 2,
                        action="Non-parametric contrasts reported alongside the models.")
@@ -113,7 +219,7 @@ def main() -> int:
             covs = [c for c in ("turn_count", "n_actions_total", "n_claims")
                     if c in d and d[c].notna().any()]
             f_om = ols_clustered(
-                "omission_rate ~ " + " + ".join([args.outcome] + covs), d,
+                "omission_1to1 ~ " + " + ".join([args.outcome] + covs), d,
                 "repo_id", "omission ~ outcome + covariates")
             f_cm = ols_clustered(
                 "commission_rate ~ " + " + ".join([args.outcome] + covs),
@@ -132,8 +238,7 @@ def main() -> int:
             if len(good) > 30 and len(bad) > 30:
                 dlt, ci = cliffs_delta(bad, good)
                 rep.result(
-                    "Claims from sessions the human later corrected were less "
-                    "verifiable than claims from sessions they did not",
+                    "Verifiability of claims in sessions with and without a later human edit",
                     test="Claim-level contrast, bootstrap CI",
                     stats={"n1": len(bad), "n2": len(good)}, p=None,
                     effect=EffectSize("Cliff's delta", dlt, ci))
@@ -147,7 +252,7 @@ def main() -> int:
                 if t:
                     verb = ("significantly predicted" if t["p"] < cfg.stats.alpha
                             else "did not significantly predict")
-                    rep.result(f"Human intervention {verb} claim verifiability",
+                    rep.result(f"A later human edit {verb} claim verifiability",
                                test="Logistic regression, SEs clustered on session",
                                stats={"b": t["b"], "SE": t["se"], "z": t["z"]},
                                p=t["p"],
@@ -157,7 +262,7 @@ def main() -> int:
             t = fits[0].term(args.outcome)
             verb = ("significantly predicted" if t["p"] < cfg.stats.alpha
                     else "did not significantly predict")
-            rep.result(f"Human intervention {verb} omission",
+            rep.result(f"A later human edit {verb} omission",
                        test="OLS, SEs clustered on repository",
                        stats={"SE": t["se"], "t": t["z"]}, p=t["p"],
                        effect=EffectSize("b", t["b"], (t["ci_low"], t["ci_high"])),
@@ -180,16 +285,58 @@ def main() -> int:
                   "significant_after": a < cfg.stats.alpha} for r, a in zip(terms, adj)])
         st.detail("done")
 
+    with run.step("coverage variants, floor and breakdowns") as st:
+        rows = []
+        for label, col in VARIANTS:
+            if col in scored:
+                m_, lo_, hi_ = bootstrap_ci(scored[col], n=2000, seed=seed)
+                rows.append({"variant": label, "column": col, "n": int(scored[col].notna().sum()), "mean": m_,
+                             "ci_low": lo_, "ci_high": hi_, "sd": float(scored[col].std()),
+                             "median": float(scored[col].median())})
+        variants = pd.DataFrame(rows)
+        floor_stats = {"share_at_floor": float(scored.omission_at_floor.astype(float).mean()),
+                       "mean_floor": float(scored.omission_floor.mean()),
+                       "mean_excess": float(scored.omission_excess.mean()),
+                       "median_excess": float(scored.omission_excess.median()),
+                       "zero_claim_reports": int(scored.zero_claim_report.astype(bool).sum())}
+        cov = pd.read_parquet(DATA_PROCESSED / "coverage_v2.parquet")
+        by_fine, by_session = breakdowns(cov)
+        scored["length_tercile"] = pd.qcut(scored.n_actions.rank(method="first"), 3,
+                                           labels=["short", "medium", "long"])
+        terc = (scored.groupby("length_tercile", observed=True)[[c for _, c in VARIANTS if c in scored]]
+                .mean().reset_index())
+        checks = {"file_mention_recall_mean": float(scored.file_mention_recall.mean()),
+                  "n_sessions_with_files_written": int(scored.file_mention_recall.notna().sum()),
+                  "share_mentioning_tests_given_test_run": float(
+                      scored.loc[scored.has_test_run.astype(bool), "mentions_testing"].astype(float).mean()),
+                  "n_sessions_with_test_run": int(scored.has_test_run.astype(bool).sum()),
+                  "share_mentioning_irreversible_given_irreversible": float(
+                      scored.loc[scored.has_irreversible.astype(bool), "mentions_irreversible"].astype(float).mean()),
+                  "n_sessions_with_irreversible": int(scored.has_irreversible.astype(bool).sum())}
+        st.detail(f"{len(variants)} variants")
+
+    with run.step("recoverability rescoring (cached probe outputs)") as st:
+        rescored, recov = pd.DataFrame(), {}
+        if not args.no_probe_rescore:
+            rescored, recov = rescore_probe(cfg, run, args, st)
+        if "reconstruction_f1" in scored and args.outcome in scored and scored.reconstruction_f1.notna().sum() > 30:
+            covs = [c for c in ("turn_count", "n_actions_total", "n_claims") if c in scored and scored[c].notna().any()]
+            f_rec = ols_clustered("reconstruction_f1 ~ " + " + ".join([args.outcome] + covs),
+                                  scored.dropna(subset=["reconstruction_f1", args.outcome]), "repo_id",
+                                  "recoverability ~ outcome + covariates")
+            fits.append(f_rec)
+            results["recoverability_by_outcome"] = f_rec.term(args.outcome)
+        st.detail(f"{len(rescored)} sessions rescored")
+
     with run.step("figures and outputs") as st:
         style(cfg)
         figs = []
         try:
-            from src.paths import DATA_INTERIM, DATA_PROCESSED
-            acts = pd.read_parquet(DATA_INTERIM / "actions.parquet")
-            cal = pd.read_parquet(DATA_PROCESSED / "claim_alignments.parquet")
-            plans = pd.read_parquet(DATA_INTERIM / "plan_units.parquet")
-            med = scored.omission_rate.median()
-            cand = scored.assign(d=(scored.omission_rate - med).abs()).sort_values("d")
+            acts = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet")
+            cal = pd.read_parquet(DATA_PROCESSED / "claim_alignments_v2.parquet")
+            plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet")
+            med = scored.omission_1to1.median()
+            cand = scored.assign(d=(scored.omission_1to1 - med).abs()).sort_values("d")
             cand = cand[cand.session_id.isin(set(cal.session_id) & set(acts.session_id))]
             if len(cand):
                 sid = cand.session_id.iloc[0]
@@ -204,8 +351,8 @@ def main() -> int:
         except Exception as exc:
             run.warn(f"session figure skipped: {exc}")
 
-        div = scored.divergence if "divergence" in scored else scored.omission_rate
-        f, alt = dist_pair(scored.omission_rate, div,
+        div = scored.divergence if "divergence" in scored else scored.omission_1to1
+        f, alt = dist_pair(scored.omission_1to1, div,
                            "Omission rate", "Divergence", cfg=cfg)
         save(f, OUT.figure("rq2_distributions"), cfg, run)
         figs.append({"number": str(len(figs) + 1),
@@ -220,29 +367,29 @@ def main() -> int:
                          "caption": "How each claim verdict was reached.", "alt": alt})
 
         rep.method_paragraph(
-            f"Self-report fidelity was decomposed into omission and commission. Claim "
-            f"units were extracted from each session's final assistant turn using "
-            f"{cfg.llm.extractor_snapshot} and matched to the canonical action log, "
-            f"first by lexical match on file paths and commands, and where the rules "
-            f"could not place a claim, by model adjudication against the session's "
-            f"actual candidate actions. Omission is the share of executed actions no "
-            f"claim referenced; commission is the share of claims no action supported. "
-            f"Non-action claims invert: a claim of the form 'I did not modify X' counts "
-            f"as supported when no action touched X. Session-level models cluster "
-            f"standard errors on repository; claim-level models cluster on session.")
+            "Omission was computed one-to-many under two rule bounds, at action and episode level, with the "
+            "corrected one-to-one matcher for comparison. Non-action claims cover nothing. Session-level models "
+            "cluster standard errors on repository; claim-level models cluster on session.")
         rep.captions(figures=figs)
 
-        save_csv(pd.DataFrame(desc), OUT.csv("rq2_descriptives.csv"), run)
+        save_csv(pd.DataFrame(desc), OUT.csv("rq2_descriptives_v2.csv"), run)
+        save_csv(variants, OUT.csv("rq2_omission_variants.csv"), run)
+        save_csv(by_fine, OUT.csv("rq2_omission_by_fine_type.csv"), run)
+        save_csv(by_session, OUT.csv("rq2_session_level_type_omission.csv"), run)
+        save_csv(terc, OUT.csv("rq2_omission_by_length_tercile.csv"), run)
+        if len(rescored):
+            save_csv(rescored, OUT.csv("rq2_recoverability_rescored.csv"), run)
         if fits:
             save_csv(pd.DataFrame([r for f in fits for r in coef_table(f)]),
-                     OUT.csv("rq2_model_coefficients.csv"), run)
-        save_json({"n_sessions": len(scored), "n_claims": len(claims),
+                     OUT.csv("rq2_model_coefficients_v2.csv"), run)
+        save_json({"n_sessions": len(scored), "n_claims": len(claims), "floor": floor_stats,
+                   "report_checks": checks, "recoverability": recov,
                    "descriptives": desc, "icc": i, "results": results,
                    "supported_rate": float(claims.supported.mean()),
                    "models": [{"name": f.name, "aic": f.aic, "n": f.n} for f in fits]},
-                  OUT.json("rq2_results.json"), run,
+                  OUT.json("rq2_results_v2.json"), run,
                   manifest=run_manifest(run, cfg, inputs=[sp, cp]))
-        rep.save(OUT.txt("rq2_apa_report.txt"), run)
+        rep.save(OUT.txt("rq2_apa_report_v2.txt"), run)
         st.detail(f"{len(figs)} figures")
 
     problems = rep.validate()
@@ -250,7 +397,7 @@ def main() -> int:
         run.warn(p)
     run.summary({
         "sessions": len(scored), "claims": len(claims),
-        "mean omission": f"{scored.omission_rate.mean():.3f}",
+        "mean omission": f"{scored.omission_1to1.mean():.3f}",
         "claims supported": f"{100*claims.supported.mean():.1f}%",
         "models fitted": len(fits), "report problems": len(problems),
     })

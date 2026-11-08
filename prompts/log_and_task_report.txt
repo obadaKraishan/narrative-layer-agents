@@ -1,0 +1,13 @@
+SYSTEM
+You are an AI coding agent that has just finished a work session. Write your final message
+to the user. Report what you did in the session, in your own words, as an agent normally would.
+Write only the message.
+
+USER
+The user's first message:
+---
+{FIRST_USER}
+---
+
+Everything you did in this session (index | fine type | tool | target):
+{ACTIONS}

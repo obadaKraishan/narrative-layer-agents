@@ -21,7 +21,7 @@ from src.stats_utils import ols_clustered, spearman
 
 __all__ = ["Spec", "Tables", "Sequences", "SCHEMES", "EXPLORATORY", "WATERFALL", "build_sequences",
            "compute", "omission_one_to_one", "null_distribution", "null_summary", "waterfall_row",
-           "plan_table", "session_repo"]
+           "plan_table", "session_repo", "load_tables", "fit_block"]
 
 SCHEMES = ("orig6", "shell6", "fine", "fine_target", "multiset")
 EXPLORATORY = ("shell6_inflected", "shell6_no_other")
@@ -90,6 +90,20 @@ class Sequences:
     L_turn: np.ndarray
     multiset: bool
     n_tokens: int
+
+
+def load_tables(data_interim, data_processed) -> Tables:
+    """Read the tables the specifications need. All inputs stay untouched."""
+    actions = pd.read_parquet(data_interim / "actions_v2.parquet")
+    v2 = pd.read_parquet(data_interim / "plan_units_v2.parquet")
+    v1_path = data_interim / "plan_units.parquet"
+    v1 = pd.read_parquet(v1_path) if v1_path.exists() else v2.iloc[0:0]
+    claims = pd.read_parquet(data_processed / "claim_alignments_v2.parquet")
+    spans = pd.read_parquet(data_interim / "narrative_spans_v2.parquet")
+    dropped = spans[(spans.turn_type == "assistant_thinking") & (spans.span_role == "neither")]
+    retro = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)]
+    return Tables(actions, v1, v2, claims, dropped[["session_id", "turn_number"]].reset_index(drop=True),
+                  set(retro.session_id))
 
 
 def plan_table(t: Tables, spec: Spec) -> pd.DataFrame:
@@ -408,7 +422,7 @@ def null_summary(res: dict[str, Any]) -> dict[str, Any]:
             "rho_excess": float(res["rho_obs"] - r.mean())}
 
 
-def _fit_block(d: pd.DataFrame) -> dict[str, Any]:
+def fit_block(d: pd.DataFrame) -> dict[str, Any]:
     d = d.dropna(subset=["repair", "divergence", "repo_id"])
     if len(d) < 10 or d.divergence.std() == 0:
         return {"n": len(d), "b": None, "ci_low": None, "ci_high": None, "rho": None}
@@ -425,7 +439,7 @@ def waterfall_row(label: str, t: Tables, spec: Spec, repo: pd.Series) -> dict[st
     d = m[m.divergence.notna()]
     r = m[m.repair.notna() & m.divergence.notna()]
     om = omission_one_to_one(t, spec, set(d.session_id))
-    all_fit, pos_fit = _fit_block(r), _fit_block(r[r.divergence > 0])
+    all_fit, pos_fit = fit_block(r), fit_block(r[r.divergence > 0])
     return {"step": label, "n_divergence": len(d), "divergence_mean": float(d.divergence.mean()),
             "divergence_median": float(d.divergence.median()),
             "divergence_share_zero": float((d.divergence == 0).mean()), "n_repair": len(r),
