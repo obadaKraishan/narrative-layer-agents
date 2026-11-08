@@ -258,19 +258,19 @@ def omission_by_type(by_fine: pd.DataFrame, by_session: pd.DataFrame, cfg=None):
     b = by_session[by_session.matcher.isin(keep)]
     order = (a[a.matcher == "strict"].sort_values("p_uncovered").fine_type.tolist())
     w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
-    fig, axes = plt.subplots(1, 2, figsize=(w, 0.24 * len(order) + 1.0), sharey=True)
-    markers = {"strict": "o", "lenient": "s"}
+    fig, axes = plt.subplots(1, 2, figsize=(w, 0.24 * len(order) + 1.2), sharey=True)
+    marks = {"strict": dict(marker="o", markersize=4.5), "lenient": dict(marker="s", markersize=7, markerfacecolor="none")}
     for ax, frame, col, label in ((axes[0], a, "p_uncovered", "Share of actions uncovered"),
                                   (axes[1], b, "p_no_action_covered", "Share of sessions with none covered")):
         for k, m in enumerate(keep):
             g = frame[frame.matcher == m].set_index("fine_type").reindex(order)
-            ax.plot(g[col], range(len(order)), linestyle="none", marker=markers[m], markersize=4.5,
-                    color=PALETTE[k], label=f"{m} bound")
+            ax.plot(g[col], range(len(order)), linestyle="none", color=PALETTE[k], label=f"{m} bound", **marks[m])
         ax.set_xlabel(label)
         ax.set_xlim(-0.02, 1.02)
         ax.grid(axis="y", visible=False)
     axes[0].set_yticks(range(len(order)), order)
-    axes[0].legend(loc="lower left")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, bbox_to_anchor=(0.55, 1.05))
     _panel_label(axes[0], "a")
     _panel_label(axes[1], "b")
     data = a.merge(b, on=["fine_type", "matcher"], how="outer")
@@ -296,7 +296,8 @@ def null_slopes(observed: float, ci: tuple[float, float] | None, draws: dict[str
         _panel_label(ax, letter)
         panels[k] = {"null_mean": float(v.mean()), "null_p95": p95, "n_perm": int(len(v))}
         rows += [{"null": k, "b": float(x)} for x in v]
-    axes[0][0].legend(loc="upper left", fontsize=7)
+    handles, leg = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, leg, loc="upper center", ncol=2, bbox_to_anchor=(0.55, 1.08))
     facts = {"observed_slope": observed, "observed_ci": list(ci) if ci else None, "panels": panels,
              "pattern": "Each panel shows the slope under a permutation null with the observed slope marked."}
     return fig, pd.DataFrame(rows), facts
@@ -307,16 +308,20 @@ def scaffold_panels(table: pd.DataFrame, measures: list[tuple[str, str]], cfg=No
     w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
     order = table.sort_values("n", ascending=False).scaffold.tolist()
     n_rows = int(np.ceil(len(measures) / 2))
-    fig, axes = plt.subplots(n_rows, 2, figsize=(w, 0.28 * len(order) * n_rows + 0.9 * n_rows), squeeze=False)
+    fig, axes = plt.subplots(n_rows, 2, figsize=(w, n_rows * (0.26 * len(order) + 0.75)), squeeze=False, sharey=True)
     axes_f = axes.ravel()
+    g = table.set_index("scaffold").reindex(order)
     for ax, (col, label) in zip(axes_f, measures):
-        g = table.set_index("scaffold").reindex(order)
         ax.plot(g[col], range(len(order)), "o", color=PALETTE[0], markersize=4.5)
         ax.set_yticks(range(len(order)), order, fontsize=7.5)
+        ax.set_ylim(-0.5, len(order) - 0.5)
+        if "slope" not in col:
+            ax.set_xlim(-0.02, 1.02)
         ax.set_xlabel(label)
         ax.grid(axis="y", visible=False)
     for ax in axes_f[len(measures):]:
         ax.set_visible(False)
+    fig.tight_layout()
     facts = {"scaffolds": order, "measures": [m for m, _ in measures], "values": table.to_dict("records"),
              "pattern": "One panel per measure; each dot is a scaffold."}
     return fig, table, facts

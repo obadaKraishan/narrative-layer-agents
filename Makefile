@@ -3,7 +3,7 @@
 PYTHON ?= python
 SEED   ?= 20260910
 
-.PHONY: help install setup data process validate rq1 rq2 rq3 all test clean check
+.PHONY: help install setup data process validate rq1 rq2 rq3 robustness jobs-dry-run coding-tools all test clean check
 
 help:
 	@echo "narrative-layer-agents"
@@ -16,7 +16,10 @@ help:
 	@echo "  make rq1        plan-execution divergence"
 	@echo "  make rq2        self-report fidelity"
 	@echo "  make rq3        narrative repair"
-	@echo "  make all        process -> validate -> rq1 rq2 rq3"
+	@echo "  make robustness nulls, category and timing variants, scaffold strata, waterfall"
+	@echo "  make jobs-dry-run  estimate the Round 2 model jobs; calls nothing"
+	@echo "  make coding-tools  draw samples and write the HTML coding tools"
+	@echo "  make all        process -> validate -> rq1 rq2 rq3 robustness"
 	@echo "  make test       run the test suite"
 	@echo "  make check      test + verify no data or secrets are staged"
 
@@ -39,7 +42,8 @@ process:
 	$(PYTHON) data_processing/04_build_analysis_dataset.py
 
 validate:
-	$(PYTHON) validation/01_validate_extractors.py
+	$(PYTHON) validation/01_validate_extractors.py --kappa-check
+	$(PYTHON) validation/01_validate_extractors.py --score-sheet
 
 rq1:
 	$(PYTHON) analysis/rq1_plan_execution_divergence/run_rq1.py --seed $(SEED)
@@ -50,7 +54,21 @@ rq2:
 rq3:
 	$(PYTHON) analysis/rq3_narrative_repair/run_rq3.py --seed $(SEED)
 
-all: process validate rq1 rq2 rq3
+robustness:
+	$(PYTHON) analysis/robustness/01_repair_nulls_and_categories.py --seed $(SEED)
+	$(PYTHON) analysis/robustness/02_mapper_timing_source.py --seed $(SEED)
+	$(PYTHON) analysis/robustness/03_scaffold_and_equivalence.py --seed $(SEED)
+	$(PYTHON) analysis/robustness/04_waterfall.py --seed $(SEED)
+
+jobs-dry-run:
+	$(PYTHON) analysis/model_jobs/run_jobs.py --job J1 --dry-run
+	$(PYTHON) analysis/model_jobs/run_jobs.py --job J2 --dry-run
+	$(PYTHON) analysis/model_jobs/run_jobs.py --job J3 --dry-run
+
+coding-tools:
+	$(PYTHON) validation/02_build_coding_tools.py
+
+all: process validate rq1 rq2 rq3 robustness
 
 test:
 	$(PYTHON) -m pytest tests/ -q

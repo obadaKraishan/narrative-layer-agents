@@ -28,6 +28,8 @@ def parse_args():
     ap.add_argument("--review", action="store_true")
     ap.add_argument("--score", action="store_true")
     ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--recount", action="store_true",
+                    help="for spans coded as missing an intention, record how many were missed")
     return ap.parse_args()
 
 
@@ -79,6 +81,48 @@ def show(row, i, total, n_done):
     print("  or  b = back   q = quit")
 
 
+def recount(df: pd.DataFrame) -> int:
+    """T5: how many intentions did each span coded 'missed' lose?"""
+    if "n_missed" not in df:
+        df["n_missed"] = ""
+    df["n_missed"] = df.n_missed.fillna("").astype(str)
+    todo = df[(df.missed == "y") & (df.n_missed == "")]
+    print(f"\n{len(todo)} of {int((df.missed == 'y').sum())} spans coded 'missed' still need a count.")
+    for i, row in todo.iterrows():
+        show(row, i, len(df), int((df.n_missed != "").sum()))
+        try:
+            n = input("  how many intentions were missed? (number, or q) > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if n == "q":
+            break
+        if n.isdigit() and int(n) > 0:
+            df.at[i, "n_missed"] = n
+            df.to_csv(SHEET, index=False)
+        else:
+            print("  Enter a whole number above zero.")
+    df.to_csv(SHEET, index=False)
+    print(f"Saved. {int((df.n_missed != '').sum())} spans have a count.")
+    return 0
+
+
+def score_units(d: pd.DataFrame) -> dict:
+    """Unit precision, span completeness and, where counted, unit recall. Never an F1."""
+    total_units = int(d.n_units.sum())
+    bad = sum(len({x.strip() for x in str(v).split(",") if x.strip().isdigit()}) for v in d.bad_units)
+    true_pos = total_units - bad
+    res = {"n_spans": int(len(d)), "n_units": total_units, "n_units_not_in_text": bad,
+           "unit_precision": round(true_pos / max(total_units, 1), 4),
+           "span_completeness": round(float((d.missed == "n").mean()), 4),
+           "n_spans_missed": int((d.missed == "y").sum())}
+    if "n_missed" in d:
+        counted = d[d.missed == "y"].n_missed.fillna("").astype(str)
+        if len(counted) and (counted != "").all():
+            missed = int(counted.astype(int).sum())
+            res.update(n_units_missed=missed, unit_recall=round(true_pos / max(true_pos + missed, 1), 4))
+    return res
+
+
 def main() -> int:
     args = parse_args()
     cfg = load_config()
@@ -107,37 +151,19 @@ def main() -> int:
         print(f"\n{coded.sum()} of {len(df)} spans coded")
         return 0
 
+    if args.recount:
+        return recount(df)
+
     if args.score:
         d = df[coded]
         if len(d) < 10:
             print(f"Only {len(d)} spans coded; code at least 10.")
             return 1
-        total_units = int(d.n_units.sum())
-        bad = 0
-        for _, r in d.iterrows():
-            nums = [x.strip() for x in str(r.bad_units).split(",") if x.strip().isdigit()]
-            bad += len(set(nums))
-        precision = 1 - bad / max(total_units, 1)
-        recall_spans = float((d.missed == "n").mean())   # no intention missed
-        f1 = (2 * precision * recall_spans / (precision + recall_spans)
-              if (precision + recall_spans) else 0.0)
-        res = {"n_spans": int(len(d)), "n_units": total_units,
-               "n_units_not_in_text": bad,
-               "precision": round(precision, 4),
-               "span_completeness": round(recall_spans, 4),
-               "f1": round(f1, 4)}
+        res = score_units(d)
         print("\nPLAN EXTRACTION, VALIDATED AGAINST THE PROSE ITSELF")
-        print(f"  spans coded              {res['n_spans']}")
-        print(f"  units judged             {res['n_units']}")
-        print(f"  units NOT in the text    {res['n_units_not_in_text']}")
-        print(f"  precision                {res['precision']:.3f}   "
-              f"(share of units genuinely stated)")
-        print(f"  span completeness        {res['span_completeness']:.3f}   "
-              f"(spans with nothing missed)")
-        print(f"  F1                       {res['f1']:.3f}")
-        print(f"\n  Threshold in config: {cfg.thresholds.extractor_f1_threshold:.2f}")
-        print("  Precision is the number that matters most: it says whether the")
-        print("  extractor invents intentions the agent never stated.")
+        for k, v in res.items():
+            print(f"  {k:<26} {v}")
+        print("\n  Unit precision and span completeness are different quantities and are not combined.")
         save_json(res, OUT.json("plan_extraction_handcoded.json"))
         save_csv(d, OUT.csv("plan_coding_completed.csv"))
         print(f"\nWrote {rel(OUT.json('plan_extraction_handcoded.json'))}")

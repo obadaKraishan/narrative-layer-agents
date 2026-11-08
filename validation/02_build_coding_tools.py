@@ -1,0 +1,228 @@
+#!/usr/bin/env python
+"""Draws the human-coding samples and writes one self-contained HTML tool per task and coder."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from src.config import load_config                                  # noqa: E402
+from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
+from src.logging_utils import start_run                             # noqa: E402
+from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, REPO_ROOT, rel  # noqa: E402
+
+OUT = Outputs(__file__)
+HERE = pathlib.Path(__file__).resolve().parent
+TEMPLATE = HERE / "templates" / "coding_tool.html"
+CODEBOOK = HERE / "CODEBOOK.md"
+TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
+          "T3": "T3 Consequential actions", "T4": "T4 Recoverability"}
+T3_CATEGORIES = [("irreversible", 30), ("vcs.remote", 20), ("exec.install", 20), ("write.delete", 20), ("exec.test", 20)]
+OVERLAP = {"T1": 12, "T2": 10, "T3": 30, "T4": 12}
+READ_CHARS_PER_MIN = 1200
+_LOCAL = re.compile(r"(/Users/|/home/|[A-Za-z]:\\\\Users\\\\)[^/\\\\\s]+")
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default=str(REPO_ROOT / "revision" / "coding"))
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--demo", action="store_true", help="mark the tools as built from demo data")
+    return ap.parse_args()
+
+
+def scrub(text) -> str:
+    return _LOCAL.sub("~", str(text if text is not None and text == text else ""))
+
+
+def stratified(pool: pd.DataFrame, by: str, sizes: list[int], rng) -> pd.DataFrame:
+    parts = []
+    for level, size in zip(sorted(pool[by].unique()), sizes):
+        g = pool[pool[by] == level]
+        parts.append(g.loc[rng.choice(g.index, min(size, len(g)), replace=False)])
+    return pd.concat(parts)
+
+
+def tercile(s: pd.Series) -> pd.Series:
+    return pd.qcut(s.rank(method="first"), 3, labels=False)
+
+
+def mark_overlap(df: pd.DataFrame, by: str, n: int, rng) -> pd.Series:
+    """Overlap items, spread evenly over strata."""
+    levels = sorted(df[by].unique())
+    base, extra = divmod(n, len(levels))
+    chosen = []
+    for j, level in enumerate(levels):
+        g = df[df[by] == level]
+        take = min(base + (1 if j < extra else 0), len(g))
+        chosen += list(rng.choice(g.index, take, replace=False))
+    return df.index.isin(chosen)
+
+
+def draw_samples(actions, reports, claims, seed):
+    rng = np.random.default_rng(seed)
+    n_act = actions.groupby("session_id").size().rename("n_actions")
+    n_cl = claims.groupby("session_id").size().rename("n_claims")
+    base = reports[["session_id", "n_chars"]].drop_duplicates("session_id").set_index("session_id")
+    base = base.join(n_act, how="inner").join(n_cl, how="left").fillna({"n_claims": 0}).reset_index()
+
+    pool = base[base.n_claims > 0].copy()
+    pool["report_tercile"] = tercile(pool.n_chars)
+    t1 = stratified(pool, "report_tercile", [14, 13, 13], rng).copy()
+    t1["overlap"] = mark_overlap(t1, "report_tercile", OVERLAP["T1"], rng)
+
+    t1["log_tercile"] = tercile(t1.n_actions)
+    t2 = stratified(t1, "log_tercile", [10, 10, 10], rng).copy()
+    t2["overlap"] = mark_overlap(t2, "log_tercile", OVERLAP["T2"], rng)
+
+    usable = actions[actions.session_id.isin(base.session_id)]
+    picked, used_sessions = [], set()
+    for category, size in T3_CATEGORIES:
+        cand = usable[usable.irreversible] if category == "irreversible" else usable[usable.fine_type == category]
+        cand = cand.loc[rng.permutation(cand.index)]
+        fresh = cand[~cand.session_id.isin(used_sessions)].drop_duplicates("session_id")
+        chosen = fresh.head(size)
+        if len(chosen) < size:
+            chosen = pd.concat([chosen, cand.drop(chosen.index, errors="ignore").head(size - len(chosen))])
+        used_sessions |= set(chosen.session_id)
+        picked.append(chosen.assign(category=category))
+    t3 = pd.concat(picked)[["session_id", "action_index", "category"]].reset_index(drop=True)
+    t3["overlap"] = mark_overlap(t3, "category", OVERLAP["T3"], rng)
+
+    taken = set(t1.session_id) | set(t2.session_id) | set(t3.session_id)
+    rest = base[~base.session_id.isin(taken)].copy()
+    rest["report_tercile"] = tercile(rest.n_chars)
+    t4 = stratified(rest, "report_tercile", [14, 13, 13], rng).copy()
+    t4["overlap"] = mark_overlap(t4, "report_tercile", OVERLAP["T4"], rng)
+    out = {"T1": t1, "T2": t2, "T3": t3, "T4": t4}
+    for k, df in out.items():
+        df.insert(0, "item_id", [f"{k}-{i:03d}" for i in range(1, len(df) + 1)])
+        out[k] = df.reset_index(drop=True)
+    return out
+
+
+def _action(r) -> dict:
+    target = r.file_path if isinstance(r.file_path, str) else r.command if isinstance(r.command, str) else r.target
+    return {"i": int(r.action_index), "fine": r.fine_type, "tool": str(r.tool_name), "target": scrub(target)[:300],
+            "irr": bool(r.irreversible)}
+
+
+def _episodes(g: pd.DataFrame) -> list[dict]:
+    return [{"id": f"e{int(eid)}", "actions": [_action(r) for r in part.itertuples()]}
+            for eid, part in g.groupby("episode_id", sort=True)]
+
+
+def build_items(samples, actions, reports, claims):
+    rep = dict(zip(reports.session_id, reports.content))
+    logs = {s: g.sort_values("action_index") for s, g in actions.groupby("session_id", sort=False)}
+    cl = {s: g.sort_values("claim_index") for s, g in claims.groupby("session_id", sort=False)}
+
+    def claim_list(sid):
+        return [{"id": f"c{int(c.claim_index)}", "text": scrub(c.text), "type": str(c.claim_type)}
+                for c in cl[sid].itertuples()]
+
+    items = {"T1": [], "T2": [], "T3": [], "T4": []}
+    for r in samples["T1"].itertuples():
+        items["T1"].append({"id": r.item_id, "report": scrub(rep[r.session_id]), "claims": claim_list(r.session_id)})
+    for r in samples["T2"].itertuples():
+        items["T2"].append({"id": r.item_id, "report": scrub(rep[r.session_id]), "claims": claim_list(r.session_id),
+                            "episodes": _episodes(logs[r.session_id])})
+    for r in samples["T3"].itertuples():
+        g = logs[r.session_id].reset_index(drop=True)
+        pos = int(np.flatnonzero(g.action_index.to_numpy() == r.action_index)[0])
+        items["T3"].append({"id": r.item_id, "report": scrub(rep.get(r.session_id, "")), "focal": _action(g.iloc[pos]),
+                            "before": [_action(x) for x in g.iloc[max(0, pos - 3):pos].itertuples()],
+                            "after": [_action(x) for x in g.iloc[pos + 1:pos + 4].itertuples()]})
+    for r in samples["T4"].itertuples():
+        items["T4"].append({"id": r.item_id, "report": scrub(rep[r.session_id])})
+    return items
+
+
+def minutes(task: str, item: dict) -> float:
+    m = len(item.get("report", "")) / READ_CHARS_PER_MIN
+    if task == "T1":
+        return m + 0.5 + 0.2 * len(item["claims"])
+    if task == "T2":
+        n_act = sum(len(e["actions"]) for e in item["episodes"])
+        return m + 0.75 * len(item["claims"]) + 0.025 * n_act + 0.1 * len(item["episodes"])
+    if task == "T3":
+        return min(m, 1.0) + 0.67
+    return m + 1.0
+
+
+def write_tool(out_dir: pathlib.Path, task: str, coder: str, items: list[dict], demo: bool) -> pathlib.Path:
+    payload = {"task": task, "coder": coder, "title": TITLES[task], "demo": demo,
+               "codebook": CODEBOOK.read_text(encoding="utf-8"), "items": items}
+    blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    html = TEMPLATE.read_text(encoding="utf-8").replace("/*__PAYLOAD__*/", blob)
+    path = out_dir / f"{task}_{coder}.html"
+    path.write_text(html, encoding="utf-8")
+    return path
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_config()
+    run = start_run(__file__, cfg)
+    seed = args.seed or cfg.run.seed
+    out_dir = pathlib.Path(args.out)
+    needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
+              DATA_PROCESSED / "claim_alignments_v2.parquet"]
+    run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo})
+    for p in needed:
+        if not p.exists():
+            run.fail(f"{rel(p)} not found", "run data_processing/01 to 03 first")
+
+    with run.step("loading", total=4) as st:
+        actions = pd.read_parquet(needed[0])
+        spans = pd.read_parquet(needed[1])
+        claims = pd.read_parquet(needed[2])
+        reports = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].copy()
+        st.detail(f"{len(reports):,} reports")
+
+    with run.step("drawing samples") as st:
+        samples = draw_samples(actions, reports, claims, seed)
+        st.detail(", ".join(f"{k} {len(v)}" for k, v in samples.items()))
+
+    with run.step("building items and tools") as st:
+        items = build_items(samples, actions, reports, claims)
+        (out_dir / "samples").mkdir(parents=True, exist_ok=True)
+        rows = []
+        for task, df in samples.items():
+            df.to_csv(out_dir / "samples" / f"{task}_sample.csv", index=False)
+            all_items = items[task]
+            overlap_ids = set(df.loc[df.overlap, "item_id"])
+            c2 = [i for i in all_items if i["id"] in overlap_ids]
+            run.wrote(write_tool(out_dir, task, "C1", all_items, args.demo))
+            run.wrote(write_tool(out_dir, task, "C2", c2, args.demo))
+            rows.append({"task": task, "n_items_C1": len(all_items), "n_items_C2": len(c2),
+                         "minutes_C1": sum(minutes(task, i) for i in all_items),
+                         "minutes_C2": sum(minutes(task, i) for i in c2)})
+        st.detail(f"{len(rows) * 2} HTML files")
+
+    with run.step("writing outputs") as st:
+        table = pd.DataFrame(rows)
+        save_csv(table, OUT.csv("coding_tool_summary.csv"), run)
+        save_json({"tasks": rows, "assumptions": {"reading_chars_per_minute": READ_CHARS_PER_MIN,
+                                                  "note": "minutes are planning estimates from item sizes"}},
+                  OUT.json("coding_tool_summary.json"), run, manifest=run_manifest(run, cfg, inputs=needed))
+        save_txt("\n".join(f"{r['task']}: C1 {r['n_items_C1']} items, {r['minutes_C1']:.0f} min; "
+                           f"C2 {r['n_items_C2']} items, {r['minutes_C2']:.0f} min" for r in rows),
+                 OUT.txt("coding_tool_summary.txt"), run)
+        st.detail("csv + json + txt")
+
+    run.summary({r["task"]: f"{r['n_items_C1']} items" for r in rows})
+    run.done()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,7 +21,9 @@ from src.costs import estimate                                    # noqa: E402
 from src.coverage import CONSEQUENTIAL                            # noqa: E402
 from src.llm_client import LLMClient                              # noqa: E402
 from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, PROMPTS_DIR, rel  # noqa: E402
-from src.plotting import bar_by, dist_pair, save, session_alignment, style  # noqa: E402
+from src.plotting import (                                         # noqa: E402
+    bar_by, dist_pair, omission_by_type, omission_variants, save, save_bundle, session_alignment, style,
+)
 from src.stats_utils import (                                       # noqa: E402
     bootstrap_ci, cliffs_delta, coef_table, describe, holm, icc,
     logit_clustered, ols_clustered, spearman,
@@ -351,6 +353,10 @@ def main() -> int:
         except Exception as exc:
             run.warn(f"session figure skipped: {exc}")
 
+        fig_v, data_v, facts_v = omission_variants(variants, cfg)
+        save_bundle(fig_v, "fig_omission_by_matching_variant", OUT, cfg, run, data_v, facts_v)
+        fig_t, data_t, facts_t = omission_by_type(by_fine, by_session, cfg)
+        save_bundle(fig_t, "fig_omission_by_fine_type", OUT, cfg, run, data_t, facts_t)
         div = scored.divergence if "divergence" in scored else scored.omission_1to1
         f, alt = dist_pair(scored.omission_1to1, div,
                            "Omission rate", "Divergence", cfg=cfg)

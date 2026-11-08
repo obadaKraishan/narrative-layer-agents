@@ -18,7 +18,7 @@ __all__ = [
     "TYPE_CUES", "RQ3_CUES", "INFLECTED_CUES", "FINE_CUES", "FINE_TYPES", "FINE_TO_COARSE",
     "PATH_RE", "classify_tool", "classify_shell", "split_segments", "annotate_actions",
     "is_irreversible", "is_irreversible_tight", "is_irreversible_recall", "render_phrase",
-    "text_target", "action_target", "mapping_table", "command_tokens", "claim_tokens",
+    "text_target", "action_target", "mapping_table", "command_tokens", "claim_tokens", "PRIORITY",
 ]
 
 TOOL_RULES: list[tuple[str, str]] = [

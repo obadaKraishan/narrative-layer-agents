@@ -17,7 +17,7 @@ from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
 from src.paths import DATA_PROCESSED, Outputs, rel                  # noqa: E402
-from src.plotting import binned_relationship, hist, repair_by_bin, save, style  # noqa: E402
+from src.plotting import binned_relationship, hist, repair_by_bin, save, save_bundle, style  # noqa: E402
 from src.stats_utils import (                                       # noqa: E402
     bootstrap_ci, coef_table, describe, icc, ols_clustered, spearman,
 )
@@ -120,17 +120,34 @@ def main() -> int:
     with run.step("figures") as st:
         style(cfg)
         figs = []
+        def facts(v: pd.Series, what: str, alt_text: str) -> dict:
+            hist_c, edges = np.histogram(v.dropna(), bins=30)
+            return {"what": what, "n": int(v.notna().sum()), "mean": float(v.mean()), "median": float(v.median()),
+                    "x_range": [float(v.min()), float(v.max())], "bin_edges": edges.tolist(),
+                    "bin_counts": hist_c.tolist(), "alt": alt_text}
+
         f, alt = hist(d.repair, "Narrative repair index", "Repair index")
-        save(f, OUT.figure("rq3_repair_distribution"), cfg, run)
+        save_bundle(f, "fig_repair_distribution", OUT, cfg, run, d[["session_id", "repair"]],
+                    facts(d.repair, "repair index", alt))
         figs.append({"number": "1", "caption": "Distribution of the repair index.", "alt": alt})
+        div_all = sess[sess.divergence.notna()]
+        f, alt = hist(div_all.divergence, "Plan-execution divergence", "Time-aligned divergence")
+        save_bundle(f, "fig_divergence_distribution", OUT, cfg, run, div_all[["session_id", "divergence"]],
+                    facts(div_all.divergence, "time-aligned divergence", alt))
+        figs.append({"number": "2", "caption": "Distribution of time-aligned divergence.", "alt": alt})
         f, alt = repair_by_bin(d, "divergence", "repair", "Plan-execution divergence", "Repair index", cfg=cfg)
-        save(f, OUT.figure("rq3_repair_by_divergence"), cfg, run)
-        figs.append({"number": "2", "caption": "Repair index against time-aligned divergence.", "alt": alt})
+        bins = pd.qcut(d.divergence.rank(method="first"), 5, labels=False)
+        by_bin = d.assign(bin=bins).groupby("bin").agg(n=("repair", "size"), divergence_min=("divergence", "min"),
+                                                       divergence_max=("divergence", "max"), median=("repair", "median"),
+                                                       mean=("repair", "mean")).reset_index()
+        save_bundle(f, "fig_repair_violins", OUT, cfg, run, d[["session_id", "divergence", "repair"]],
+                    {"n": int(len(d)), "bins": by_bin.to_dict("records"), "alt": alt})
+        figs.append({"number": "3", "caption": "Repair index across bins of time-aligned divergence.", "alt": alt})
         if "reconstruction_f1" in d and d.reconstruction_f1.notna().any():
             f, alt = binned_relationship(d, "divergence", "reconstruction_f1", "Divergence", "Reconstruction $F_1$",
                                          cfg=cfg, ref=None)
             save(f, OUT.figure("rq3_reconstruction_by_divergence"), cfg, run)
-            figs.append({"number": "3", "caption": "Reconstruction F1 against divergence.", "alt": alt})
+            figs.append({"number": "4", "caption": "Reconstruction F1 against divergence.", "alt": alt})
         rep.captions(figures=figs)
         st.detail(f"{len(figs)} figures")
 
