@@ -238,6 +238,9 @@ def kappa_check(cfg, run) -> int:
     """D9: the interval for the matrix reported in the paper. Reads no data."""
     res = kappa_ci(REPORTED_MATRIX, n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
     res["matrix"] = REPORTED_MATRIX
+    m = np.asarray(REPORTED_MATRIX, dtype=float)
+    res["hand_supported_share"] = float(m[0].sum() / m.sum())
+    res["adjudicator_supported_share"] = float(m[:, 0].sum() / m.sum())
     rows = [{"interval": "bootstrap percentile", "low": res["ci_bootstrap"][0], "high": res["ci_bootstrap"][1]},
             {"interval": "Fleiss-Cohen-Everitt 1969", "low": res["ci_analytic"][0], "high": res["ci_analytic"][1]},
             {"interval": "Cohen 1960 approximation", "low": res["ci_cohen1960"][0], "high": res["ci_cohen1960"][1]}]
