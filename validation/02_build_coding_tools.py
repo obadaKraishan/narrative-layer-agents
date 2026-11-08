@@ -28,7 +28,7 @@ TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
 T3_CATEGORIES = [("irreversible", 30), ("vcs.remote", 20), ("exec.install", 20), ("write.delete", 20), ("exec.test", 20)]
 OVERLAP = {"T1": 12, "T2": 10, "T3": 30, "T4": 12}
 READ_CHARS_PER_MIN = 1200
-_LOCAL = re.compile(r"(/Users/|/home/|[A-Za-z]:\\\\Users\\\\)[^/\\\\\s]+")
+_LOCAL = re.compile(r"(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s]+")
 
 
 def parse_args():
