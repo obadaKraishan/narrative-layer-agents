@@ -13,7 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import pandas as pd  # noqa: E402
 
 from src.config import load_config                              # noqa: E402
-from src.costs import check_cap, estimate                       # noqa: E402
+from src.costs import check_cap, estimate, record_spend, spent_so_far  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.llm_client import LLMClient, LLMError                  # noqa: E402
 from src.logging_utils import fmt_int, start_run                # noqa: E402
@@ -198,10 +198,11 @@ def main() -> int:
                     run.fail(f"{len(miss):,} prompts are not cached and spending is off.",
                              "Run --dry-run and check the prompts, or pass --allow-spend --max-usd N.")
                 if miss:
-                    check_cap(plan_est.usd, 0.0, min(args.max_usd, float(cfg.spend["round_cap_usd"])), "02 extraction")
+                    check_cap(plan_est.usd, spent_so_far(), min(args.max_usd, float(cfg.spend["round_cap_usd"])), "02 extraction")
                     ok, msg = client.preflight()
                     if not ok:
                         run.fail(f"The model rejected a test call: {msg}", "Check the API key in .env.")
+                    record_spend(plan_est.usd)
                 only = not args.allow_spend
                 cb = lambda d, n: st.progress(d, n, f"{d}/{n} spans")
                 prose_plans, bad_p = parse_units(p_use, client.map(p_items, workers=args.workers, progress=cb,

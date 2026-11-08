@@ -6,11 +6,17 @@ if __package__ in (None, ""):  # pragma: no cover
     import sys as _sys, pathlib as _pl
     _sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))
 
+import json
 import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
-__all__ = ["estimate_tokens", "CostEstimate", "estimate", "check_cap", "SpendCapExceeded"]
+from src.paths import LOGS_DIR
+
+__all__ = ["estimate_tokens", "CostEstimate", "estimate", "check_cap", "SpendCapExceeded", "spent_so_far",
+           "record_spend"]
+
+SPEND_FILE = LOGS_DIR / "round_spend.json"
 
 
 class SpendCapExceeded(RuntimeError):
@@ -57,3 +63,13 @@ def check_cap(est_usd: float, spent_usd: float, cap_usd: float, what: str) -> No
     if spent_usd + est_usd > cap_usd:
         raise SpendCapExceeded(
             f"{what}: {est_usd:.4f} USD on top of {spent_usd:.4f} USD exceeds the cap of {cap_usd:.2f} USD")
+
+
+def spent_so_far() -> float:
+    """USD already committed this round, across every script that can spend."""
+    return float(json.loads(SPEND_FILE.read_text()).get("usd", 0.0)) if SPEND_FILE.exists() else 0.0
+
+
+def record_spend(usd: float) -> None:
+    SPEND_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SPEND_FILE.write_text(json.dumps({"usd": spent_so_far() + usd}))

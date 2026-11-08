@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import pathlib
 import sys
 
@@ -14,14 +13,13 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from src.config import load_config                                  # noqa: E402
-from src.costs import check_cap, estimate, estimate_tokens          # noqa: E402
+from src.costs import check_cap, estimate, estimate_tokens, record_spend, spent_so_far  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.llm_client import LLMClient                                # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
-from src.paths import DATA_INTERIM, DATA_PROCESSED, DATA_RAW, LOGS_DIR, Outputs, PROMPTS_DIR  # noqa: E402
+from src.paths import DATA_INTERIM, DATA_PROCESSED, DATA_RAW, Outputs, PROMPTS_DIR  # noqa: E402
 
 OUT = Outputs(__file__)
-SPEND_FILE = LOGS_DIR / "round_spend.json"
 OUTPUT_TOKENS = {"J1": 400, "J2": 150, "J3": 500, "J3_extract": 300}
 
 
@@ -138,17 +136,6 @@ def j3_items(sample, actions, first_user, variant: str):
         items.append((system, user))
         owners.append(sid)
     return items, owners
-
-
-def spent_so_far() -> float:
-    if SPEND_FILE.exists():
-        return float(json.loads(SPEND_FILE.read_text()).get("usd", 0.0))
-    return 0.0
-
-
-def record_spend(usd: float) -> None:
-    SPEND_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SPEND_FILE.write_text(json.dumps({"usd": spent_so_far() + usd}))
 
 
 def main() -> int:

@@ -35,6 +35,7 @@ def parse_args():
     ap.add_argument("--legacy", action="store_true",
                     help="run the submitted paper's matching and adjudication path")
     ap.add_argument("--dry-run", action="store_true", help="make no model calls and write no tables")
+    ap.add_argument("--allow-spend", action="store_true", help="legacy path: permit model calls")
     ap.add_argument("--no-probe", action="store_true", help="legacy path: skip the reconstruction probe")
     ap.add_argument("--no-adjudicate", action="store_true", help="legacy path: rules only")
     ap.add_argument("--max-calls", type=int, default=None)
@@ -226,6 +227,10 @@ def legacy_main(args, cfg, run) -> int:
         run.note("dry run of the legacy path: no calls made; see the corrected path for cache counts")
         run.done()
         return 0
+
+    if not (args.no_probe and args.no_adjudicate) and not args.allow_spend:
+        run.fail("The legacy adjudication and probe path can call a model, and spending is off.",
+                 "Pass --no-probe --no-adjudicate, or --allow-spend if a re-run is really intended.")
 
     client = None
     if not (args.no_probe and args.no_adjudicate):
