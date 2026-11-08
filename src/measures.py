@@ -442,7 +442,8 @@ def waterfall_row(label: str, t: Tables, spec: Spec, repo: pd.Series) -> dict[st
     all_fit, pos_fit = fit_block(r), fit_block(r[r.divergence > 0])
     return {"step": label, "n_divergence": len(d), "divergence_mean": float(d.divergence.mean()),
             "divergence_median": float(d.divergence.median()),
-            "divergence_share_zero": float((d.divergence == 0).mean()), "n_repair": len(r),
+            "divergence_share_zero": float((d.divergence == 0).mean()), "n_at_zero_divergence": int((d.divergence == 0).sum()),
+            "n_at_zero_in_repair": int((r.divergence == 0).sum()), "n_repair": len(r),
             "repair_mean": float(r.repair.mean()), "repair_median": float(r.repair.median()),
             "repair_share_positive": float((r.repair > 0).mean()),
             "b_all": all_fit["b"], "b_all_ci_low": all_fit["ci_low"], "b_all_ci_high": all_fit["ci_high"],

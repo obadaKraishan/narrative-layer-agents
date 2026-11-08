@@ -65,6 +65,36 @@ DICTIONARY = {
 }
 
 
+def reconciliation(s, df, actions, spans_exists: bool) -> dict:
+    """The Section 7 accounting that needs joining tables, from the baseline and v2 outputs."""
+    out: dict = {}
+    u_p, c_p, a_p = (DATA_INTERIM / "claim_units.parquet", DATA_PROCESSED / "claim_alignments.parquet",
+                     DATA_PROCESSED / "alignments.parquet")
+    if u_p.exists():
+        units = pd.read_parquet(u_p)
+        with_log = set(actions.session_id)
+        out["claims"] = {"extracted": len(units),
+                         "by_claim_type": {str(k): int(v) for k, v in units.claim_type.value_counts(dropna=False).items()},
+                         "in_sessions_without_a_log": int((~units.session_id.isin(with_log)).sum())}
+    if c_p.exists():
+        cal = pd.read_parquet(c_p)
+        out.setdefault("claims", {})["in_claim_table"] = len(cal)
+        out["claims"]["claim_table_by_type"] = {str(k): int(v) for k, v in cal.claim_type.value_counts(dropna=False).items()}
+    if a_p.exists():
+        v1 = pd.read_parquet(a_p)
+        out["paper_cascade"] = {"omission_defined": int(v1.omission_rate.notna().sum()) if "omission_rate" in v1 else None,
+                                "probe_n": int(v1.reconstruction_f1.notna().sum()) if "reconstruction_f1" in v1 else None,
+                                "probed_without_omission": int((v1.reconstruction_f1.notna() & v1.omission_rate.isna()).sum())
+                                if {"omission_rate", "reconstruction_f1"} <= set(v1.columns) else None,
+                                "divergence_defined": int(v1.divergence.notna().sum()) if "divergence" in v1 else None}
+    n = max(len(s), 1)
+    out["agents"] = {str(k): {"n": int(v), "share": float(v / n)} for k, v in s.agent.value_counts(dropna=False).items()} \
+        if "agent" in s else {}
+    out["distinct_models"] = sorted(str(m) for m in actions.model.dropna().unique()) if "model" in actions else []
+    out["n_distinct_models"] = len(out["distinct_models"])
+    return out
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", default=str(DATA_RAW / "swechat"))
@@ -285,6 +315,10 @@ def main() -> int:
             if len(pair) > 3:
                 corr = float(pair.corr().iloc[0, 1])
 
+        recon = reconciliation(s, df, actions, spans_p.exists())
+        save_json(recon, OUT.json("reconciliation_v2.json"), run, manifest=run_manifest(run, cfg, inputs=[sess_src]))
+        save_csv(pd.DataFrame([{"agent": k, **v} for k, v in recon["agents"].items()]),
+                 OUT.csv("agent_shares_v2.csv"), run)
         diagnostics = outcome_diagnostics(df)
         for d in diagnostics:
             if not d.get("usable"):

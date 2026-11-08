@@ -73,7 +73,7 @@ def build_raw(data_dir: pathlib.Path, n_sessions: int, seed: int) -> None:
             for _ in range(int(rng.integers(1, 9))):
                 tool, cmd = TOOLS[int(rng.integers(0, len(TOOLS)))]
                 path = str(rng.choice(FILES)) if cmd is None else None
-                add("tool_use", "tool_use", "{}", tool, f"/home/dev/proj/{path}" if path else None, cmd)
+                add("tool_use", "tool_use", "{}", tool, f"/workspace/proj/{path}" if path else None, cmd)
                 add("tool_result", "tool_result", "ok")
             if rng.random() < 0.3:
                 todo = [{"content": x, "status": "completed"} for x in ["Read the handler", "Fix the bug", "Run the tests"]]

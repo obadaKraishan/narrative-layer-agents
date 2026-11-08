@@ -307,6 +307,25 @@ def main() -> int:
                                            labels=["short", "medium", "long"])
         terc = (scored.groupby("length_tercile", observed=True)[[c for _, c in VARIANTS if c in scored]]
                 .mean().reset_index())
+        def check_row(frame: pd.DataFrame) -> dict:
+            test = frame.has_test_run.astype(bool)
+            irr = frame.has_irreversible.astype(bool)
+            return {"n": len(frame), "file_mention_recall_mean": float(frame.file_mention_recall.mean()),
+                    "share_mentioning_tests_given_test_run": float(frame.loc[test, "mentions_testing"].astype(float).mean()),
+                    "share_mentioning_irreversible_given_irreversible":
+                        float(frame.loc[irr, "mentions_irreversible"].astype(float).mean())}
+
+        tercile_of = scored.set_index("session_id").length_tercile
+        cov_t = cov.assign(length_tercile=cov.session_id.map(tercile_of)).dropna(subset=["length_tercile"])
+        fine_rows, sess_rows, check_rows = [], [], []
+        for level, g in cov_t.groupby("length_tercile", observed=True):
+            a_, b_ = breakdowns(g)
+            fine_rows.append(a_.assign(length_tercile=level))
+            sess_rows.append(b_.assign(length_tercile=level))
+            check_rows.append({"length_tercile": level, **check_row(scored[scored.length_tercile == level])})
+        by_fine_terc = pd.concat(fine_rows, ignore_index=True) if fine_rows else pd.DataFrame()
+        by_session_terc = pd.concat(sess_rows, ignore_index=True) if sess_rows else pd.DataFrame()
+        checks_terc = pd.DataFrame(check_rows)
         checks = {"file_mention_recall_mean": float(scored.file_mention_recall.mean()),
                   "n_sessions_with_files_written": int(scored.file_mention_recall.notna().sum()),
                   "share_mentioning_tests_given_test_run": float(
@@ -383,6 +402,9 @@ def main() -> int:
         save_csv(by_fine, OUT.csv("rq2_omission_by_fine_type.csv"), run)
         save_csv(by_session, OUT.csv("rq2_session_level_type_omission.csv"), run)
         save_csv(terc, OUT.csv("rq2_omission_by_length_tercile.csv"), run)
+        save_csv(by_fine_terc, OUT.csv("rq2_fine_type_by_length_tercile.csv"), run)
+        save_csv(by_session_terc, OUT.csv("rq2_session_type_by_length_tercile.csv"), run)
+        save_csv(checks_terc, OUT.csv("rq2_report_checks_by_length_tercile.csv"), run)
         if len(rescored):
             save_csv(rescored, OUT.csv("rq2_recoverability_rescored.csv"), run)
         if fits:
