@@ -17,10 +17,23 @@ llm:
   # time and would make the run unreproducible.
   extractor_snapshot: "claude-haiku-4-5-20251001"
   probe_snapshot: "claude-haiku-4-5-20251001"
+  matcher_snapshot: "claude-haiku-4-5-20251001"
+  oversight_snapshot: "claude-haiku-4-5-20251001"
+  synth_snapshot: "claude-haiku-4-5-20251001"
+  stronger_snapshot: "claude-opus-4-5-20251101"   # priced for the Round 2 matcher pilot
   temperature: 0.0              # not deterministic in practice; see the paper
   max_tokens: 4096
   timeout_seconds: 120
   max_retries: 5
+
+spend:
+  round_cap_usd: 2.0            # hard ceiling on real calls in one revision round
+  chars_per_token: 3.5          # fallback when the count_tokens endpoint is unavailable
+  batch_discount: 0.5           # Message Batches price multiplier
+
+prices_usd_per_mtok:            # confirm against the published price list before spending
+  claude-haiku-4-5-20251001: {input: 1.0, output: 5.0}
+  claude-opus-4-5-20251101: {input: 5.0, output: 25.0}
 
 thresholds:
   extractor_f1_threshold: 0.75  # set before validation was run

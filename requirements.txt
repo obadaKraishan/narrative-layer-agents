@@ -17,6 +17,7 @@ scipy==1.14.1
 statsmodels==0.14.4        # GLMM, survival models, model comparison
 scikit-learn==1.5.2        # alignment metrics, confusion matrices
 krippendorff==0.8.1        # inter-rater reliability
+numba==0.60.0              # exact LCS over the permutation nulls
 
 # --- figures ---------------------------------------------------------------
 matplotlib==3.9.3

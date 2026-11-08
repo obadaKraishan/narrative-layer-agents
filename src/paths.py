@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 from typing import Iterable
 
@@ -41,7 +42,10 @@ SRC_DIR = REPO_ROOT / "src"
 PROMPTS_DIR = REPO_ROOT / "prompts"
 TESTS_DIR = REPO_ROOT / "tests"
 
-DATA_DIR = REPO_ROOT / "data"                 # gitignored
+_DATA_OVERRIDE = os.environ.get("NLA_DATA_DIR")
+_OUTPUT_OVERRIDE = os.environ.get("NLA_OUTPUT_ROOT")
+
+DATA_DIR = pathlib.Path(_DATA_OVERRIDE).resolve() if _DATA_OVERRIDE else REPO_ROOT / "data"   # gitignored
 DATA_RAW = DATA_DIR / "raw"
 DATA_INTERIM = DATA_DIR / "interim"
 DATA_PROCESSED = DATA_DIR / "processed"
@@ -76,7 +80,11 @@ def rel(path: pathlib.Path | str) -> str:
     try:
         return str(p.relative_to(REPO_ROOT))
     except ValueError:
-        return str(p)
+        pass
+    try:
+        return str(pathlib.Path("data") / p.relative_to(DATA_DIR))
+    except ValueError:
+        return p.name
 
 
 def human_size(path: pathlib.Path | str) -> str:
@@ -110,7 +118,13 @@ class Outputs:
     def __init__(self, script_file: str | pathlib.Path, base: pathlib.Path | None = None):
         self.script_path = pathlib.Path(script_file).resolve()
         self.script_name = self.script_path.name
-        self.root = (base or self.script_path.parent) / "outputs"
+        parent = base or self.script_path.parent
+        if _OUTPUT_OVERRIDE and base is None:
+            try:
+                parent = pathlib.Path(_OUTPUT_OVERRIDE) / self.script_path.parent.relative_to(REPO_ROOT)
+            except ValueError:
+                pass
+        self.root = parent / "outputs"
 
     def _sub(self, kind: str, name: str) -> pathlib.Path:
         d = self.root / kind
