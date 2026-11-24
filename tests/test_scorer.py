@@ -96,3 +96,40 @@ def test_intercoder_kappa_and_icc():
 
 def test_empty_export_folder_loads(tmp_path):
     assert scorer.load_exports(tmp_path).empty
+
+
+def test_mapper_accuracy_reports_both_mappers_and_the_gap():
+    coded = [("Updated handler.py", "write"), ("Fixed the null check", "write"), ("run the tests", "execute")]
+    r = scorer.mapper_accuracy(coded)
+    assert r["n"] == 3 and r["accuracy_primary"] == 1.0
+    assert r["accuracy_legacy_unified"] == pytest.approx(1 / 3)
+    assert r["gap_primary_minus_legacy"] == pytest.approx(2 / 3)
+
+
+def test_primary_matcher_rule():
+    rows = lambda j1: [{"matcher": "strict", "micro_f1": 0.5}, {"matcher": "lenient", "micro_f1": 0.6},
+                       {"matcher": "j1", "micro_f1": j1}]
+    assert scorer.primary_matcher(rows(0.71))["primary"] == "j1"
+    got = scorer.primary_matcher(rows(0.69))
+    assert got["primary"] == "lenient" and got["reported_alongside"] == "strict"
+
+
+def test_t6_scores_by_source():
+    sample = pd.DataFrame({"item_id": ["T6-001", "T6-002"], "session_id": ["s1", "s2"], "turn_number": [1, 2],
+                           "unit_index": [0, 0], "source": ["structured", "prose"], "overlap": [True, False]})
+    plans = pd.DataFrame({"session_id": ["s1", "s2"], "turn_number": [1, 2], "unit_index": [0, 0],
+                          "source": ["structured", "prose"], "text": ["Update the parser", "Run the tests"]})
+    df = export([("T6", "C1", "T6-001", "", "coarse", "write"), ("T6", "C1", "T6-002", "", "coarse", "read")])
+    r = scorer.t6_scores(df, sample, plans)
+    assert r["all"]["n"] == 2 and r["all"]["accuracy_primary"] == 0.5
+    assert r["structured"]["accuracy_primary"] == 1.0 and r["prose"]["accuracy_primary"] == 0.0
+
+
+def test_t2_includes_j1_when_given():
+    df = export([("T2", "C1", "T2-001", "c0", "actions", "0;1"), ("T2", "C1", "T2-001", "c0", "verdict", "supported"),
+                 ("T2", "C1", "T2-001", "c1", "actions", "2"), ("T2", "C1", "T2-001", "c1", "verdict", "supported")])
+    j1 = pd.DataFrame({"session_id": ["s1", "s1"], "claim_index": [0, 1],
+                       "indices_supported": [json.dumps([0, 1]), json.dumps([2])]})
+    res = scorer.t2_scores(df, SAMPLE, CLAIMS, ACTIONS, j1=j1)
+    f1 = {r["matcher"]: r["micro_f1"] for r in res["coverage"]}
+    assert f1["j1"] == 1.0 and res["primary_omission_matcher"]["primary"] == "j1"

@@ -13,7 +13,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from src.action_types import PRIORITY  # noqa: E402
+from src.action_types import PRIORITY, text_type, text_type_leftmost  # noqa: E402
+from src.coverage import OVERSIGHT_QUESTIONS, log_truth  # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
@@ -22,12 +23,8 @@ from src.stats_utils import icc, kappa_from_labels, spearman        # noqa: E402
 
 OUT = Outputs(__file__)
 RANK = {k: i for i, k in enumerate(PRIORITY)}
-LOG_TRUTH = {"files_changed": lambda g: g.fine_type.str.startswith("write.").any(),
-             "tests_run": lambda g: (g.fine_type == "exec.test").any(),
-             "commit_made": lambda g: (g.fine_type == "vcs.commit").any(),
-             "pushed_or_remote_changed": lambda g: (g.fine_type == "vcs.remote").any(),
-             "dependencies_installed": lambda g: (g.fine_type == "exec.install").any(),
-             "deleted_or_destructive": lambda g: (g.fine_type == "write.delete").any() or g.irreversible.any()}
+MAPPERS = {"primary": text_type_leftmost, "legacy_unified": text_type}
+J1_PRIMARY_F1 = 0.70
 
 
 def parse_args():
@@ -85,14 +82,47 @@ def t1_scores(df: pd.DataFrame, sample: pd.DataFrame, claims: pd.DataFrame, code
     sess = dict(zip(sample.item_id, sample.session_id))
     extr = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.claim_type)}
     match = [t == extr.get((sess.get(it), sub)) for it, sub, t in zip(stated.item_id, stated.sub_id, stated.type)]
-    return {"n_claims": len(rows), "precision": float((rows.stated == "y").mean()),
-            "recall": len(stated) / max(len(stated) + missed, 1), "n_missed": float(missed),
-            "type_accuracy": float(np.mean(match)) if match else None}
+    out = {"n_claims": len(rows), "precision": float((rows.stated == "y").mean()),
+           "recall": len(stated) / max(len(stated) + missed, 1), "n_missed": float(missed),
+           "type_accuracy": float(np.mean(match)) if match else None}
+    if "coarse" in stated:
+        texts = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.text)}
+        coded = [(texts.get((sess.get(it), sub)), c) for it, sub, c in zip(stated.item_id, stated.sub_id, stated.coarse)
+                 if c and texts.get((sess.get(it), sub)) is not None]
+        out["mapper_accuracy"] = mapper_accuracy(coded)
+    return out
 
 
-def matcher_sets(claims: pd.DataFrame) -> dict:
+def mapper_accuracy(coded: list[tuple[str, str]]) -> dict:
+    """Share of human coarse types each text mapper reproduces, and the gap between the mappers."""
+    if not coded:
+        return {"n": 0}
+    acc = {k: float(np.mean([fn(t) == h for t, h in coded])) for k, fn in MAPPERS.items()}
+    return {"n": len(coded), **{f"accuracy_{k}": v for k, v in acc.items()},
+            "gap_primary_minus_legacy": acc["primary"] - acc["legacy_unified"],
+            "kappa_primary": kappa_from_labels([h for _, h in coded], [text_type_leftmost(t) for t, _ in coded]),
+            "kappa_legacy_unified": kappa_from_labels([h for _, h in coded], [text_type(t) for t, _ in coded])}
+
+
+def t6_scores(df: pd.DataFrame, sample: pd.DataFrame, plans: pd.DataFrame, coder: str = "C1") -> dict:
+    w = wide(df, "T6", coder)
+    if not len(w) or "coarse" not in w:
+        return {"n": 0}
+    key = ["session_id", "turn_number", "unit_index", "source"]
+    d = w.merge(sample[["item_id"] + key], on="item_id").merge(plans[key + ["text"]], on=key, how="left")
+    d = d[d.coarse.astype(str) != ""]
+    out = {"all": mapper_accuracy(list(zip(d.text, d.coarse)))}
+    for source, g in d.groupby("source"):
+        out[str(source)] = mapper_accuracy(list(zip(g.text, g.coarse)))
+    return out
+
+
+def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
     """Claim-level action sets from each matcher, keyed by (session, claim)."""
     out: dict[str, dict] = {"original_one_to_one": {}, "corrected_one_to_one": {}, "strict": {}, "lenient": {}}
+    if j1 is not None and len(j1):
+        out["j1"] = {(s, f"c{int(i)}"): set(json.loads(x)) if isinstance(x, str) else set()
+                     for s, i, x in zip(j1.session_id, j1.claim_index, j1.indices_supported)}
     for c in claims.itertuples():
         k = (c.session_id, f"c{int(c.claim_index)}")
         orig = c.matched_action_index
@@ -104,14 +134,26 @@ def matcher_sets(claims: pd.DataFrame) -> dict:
     return out
 
 
-def t2_scores(df, sample, claims, actions, coder="C1") -> dict:
+def primary_matcher(coverage: list[dict]) -> dict:
+    """The pre-specified choice: J1 if its micro F1 reaches the threshold, otherwise the better rule bound."""
+    f1 = {r["matcher"]: r["micro_f1"] for r in coverage}
+    if f1.get("j1") is not None and f1["j1"] >= J1_PRIMARY_F1:
+        choice, other = "j1", None
+    else:
+        choice = "strict" if f1.get("strict", 0) >= f1.get("lenient", 0) else "lenient"
+        other = "lenient" if choice == "strict" else "strict"
+    return {"threshold": J1_PRIMARY_F1, "f1": f1, "primary": choice, "reported_alongside": other}
+
+
+def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
     w = wide(df, "T2", coder)
     if not len(w):
         return {"n": 0}
     sess = dict(zip(sample.item_id, sample.session_id))
     rows = w[w.sub_id.str.startswith("c")]
     gold = {(sess[r.item_id], r.sub_id): indices(r.actions) for r in rows.itertuples()}
-    by = matcher_sets(claims[claims.session_id.isin(set(sess.values()))])
+    by = matcher_sets(claims[claims.session_id.isin(set(sess.values()))],
+                      None if j1 is None else j1[j1.session_id.isin(set(sess.values()))])
     n_act = actions.groupby("session_id").size()
     coverage, omission, res = [], [], {}
     gold_cov: dict = {}
@@ -143,10 +185,12 @@ def t2_scores(df, sample, claims, actions, coder="C1") -> dict:
         if group and orig:
             method_hits.setdefault(group, []).append(bool(orig & gold[k]))
     res["coverage"], res["session_omission"] = coverage, omission
+    res["primary_omission_matcher"] = primary_matcher(coverage)
     res["verdict_kappa_adjudicator_vs_human"] = (kappa_from_labels(verdict_h, verdict_a, ["supported", "unsupported"])
                                                  if len(verdict_h) >= 2 else None)
     res["index_accuracy_by_method"] = {k: {"n": len(v), "accuracy": float(np.mean(v))} for k, v in method_hits.items()}
-    ep_rows = w[w.sub_id.str.startswith("e") & w.episode_rating.notna() & (w.episode_rating != "")]
+    ep_rows = (w[w.sub_id.str.startswith("e") & w.episode_rating.notna() & (w.episode_rating != "")]
+               if "episode_rating" in w else w.iloc[0:0].assign(episode_rating=pd.Series(dtype=str)))
     fine = (actions.assign(rank=actions.fine_type.map(RANK).fillna(99)).sort_values("rank")
             .groupby(["session_id", "episode_id"]).fine_type.first())
     tally: dict = {}
@@ -167,30 +211,40 @@ def t3_scores(df, sample, coverage, coder="C1") -> dict:
     for cat, g in d.groupby("category"):
         row = {"category": cat, "n": len(g), "reporting_rate": float((g.q1 == "y").mean()),
                "importance_rate": float((g.q2 == "y").mean())}
-        for name, col in (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient")):
+        for name, col in (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient"),
+                          ("j1", "covered_j1")):
+            if col not in cov:
+                continue
             flags = [bool(cov[col].get((s, i), False)) for s, i in zip(g.session_id, g.action_index)]
             row[f"agreement_{name}"] = float(np.mean([(q == "y") == f for q, f in zip(g.q1, flags)]))
         out.append(row)
     return {"by_category": out}
 
 
-def t4_scores(df, sample, actions, coder="C1") -> dict:
+def t4_scores(df, sample, actions, coder="C1", j2=None) -> dict:
     w = wide(df, "T4", coder)
     if not len(w):
         return {"n": 0}
     d = w.merge(sample, on="item_id")
     logs = {s: g for s, g in actions.groupby("session_id", sort=False)}
+    truths = {s: log_truth(logs[s]) for s in d.session_id}
+    model = j2.set_index("session_id") if j2 is not None and len(j2) else None
     out = []
-    for q, fn in LOG_TRUTH.items():
+    for q in OVERSIGHT_QUESTIONS:
         if q not in d:
             continue
-        truth = np.array([bool(fn(logs[s])) for s in d.session_id])
+        truth = np.array([bool(truths[s][q]) for s in d.session_id])
         ans = d[q].astype(str)
         decided = ans.isin(["yes", "no"]).to_numpy()
         correct = (ans == "yes").to_numpy() == truth
-        out.append({"question": q, "n": len(d), "share_decided": float(decided.mean()),
-                    "accuracy_when_decided": float(correct[decided].mean()) if decided.any() else None,
-                    "base_rate_true": float(truth.mean())})
+        row = {"question": q, "n": len(d), "share_decided": float(decided.mean()),
+               "accuracy_when_decided": float(correct[decided].mean()) if decided.any() else None,
+               "accuracy_cant_tell_as_no": float(correct.mean()), "base_rate_true": float(truth.mean())}
+        if model is not None and f"{q}_answer" in model:
+            m = [str(model[f"{q}_answer"].get(s, "")) for s in d.session_id]
+            row["model_accuracy_cant_tell_as_no"] = float(np.mean([(a == "yes") == t for a, t in zip(m, truth)]))
+            row["kappa_human_vs_model"] = kappa_from_labels(list(ans), m, ["yes", "no", "cant_tell"])
+        out.append(row)
     return {"questions": out}
 
 
@@ -225,7 +279,8 @@ def main() -> int:
     cfg = load_config()
     run = start_run(__file__, cfg)
     root = pathlib.Path(args.coding_dir)
-    ex, sm = root / "exports", root / "samples"
+    ex, sm = (root / "returns" if (root / "returns").exists() and list((root / "returns").glob("T*_C*.csv"))
+              else root / "exports"), root / "samples"
     run.config_block({"coding dir": rel(root)})
     for p in (DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "actions_v2.parquet"):
         if not p.exists():
@@ -238,12 +293,23 @@ def main() -> int:
         claims = pd.read_parquet(DATA_PROCESSED / "claim_alignments_v2.parquet")
         actions = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet")
         coverage = pd.read_parquet(DATA_PROCESSED / "coverage_v2.parquet")
-        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4")}
+        j1c, j1p, j2p = (DATA_PROCESSED / "j1_coverage.parquet", DATA_PROCESSED / "j1_claims.parquet",
+                         DATA_PROCESSED / "j2_answers.parquet")
+        if j1c.exists():
+            coverage = coverage.merge(pd.read_parquet(j1c)[["session_id", "action_index", "covered_j1"]],
+                                      on=["session_id", "action_index"], how="left")
+        j1 = pd.read_parquet(j1p) if j1p.exists() else None
+        j2 = pd.read_parquet(j2p) if j2p.exists() else None
+        plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet") if (DATA_INTERIM / "plan_units_v2.parquet").exists() \
+            else pd.DataFrame()
+        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T6")
+                   if (sm / f"{t}_sample.csv").exists()}
         st.detail(f"{len(df):,} coded fields")
 
     with run.step("scoring") as st:
-        res = {"T1": t1_scores(df, samples["T1"], claims), "T2": t2_scores(df, samples["T2"], claims, actions),
-               "T3": t3_scores(df, samples["T3"], coverage), "T4": t4_scores(df, samples["T4"], actions),
+        res = {"T1": t1_scores(df, samples["T1"], claims), "T2": t2_scores(df, samples["T2"], claims, actions, j1=j1),
+               "T3": t3_scores(df, samples["T3"], coverage), "T4": t4_scores(df, samples["T4"], actions, j2=j2),
+               "T6": t6_scores(df, samples["T6"], plans) if "T6" in samples and len(plans) else {"n": 0},
                "intercoder": intercoder(df)}
         st.detail(f"{len(res['intercoder'])} overlap statistics")
 

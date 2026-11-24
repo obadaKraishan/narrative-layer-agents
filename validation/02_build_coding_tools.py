@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import sys
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -24,11 +25,31 @@ HERE = pathlib.Path(__file__).resolve().parent
 TEMPLATE = HERE / "templates" / "coding_tool.html"
 CODEBOOK = HERE / "CODEBOOK.md"
 TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
-          "T3": "T3 Consequential actions", "T4": "T4 Recoverability"}
-T3_CATEGORIES = [("irreversible", 30), ("vcs.remote", 20), ("exec.install", 20), ("write.delete", 20), ("exec.test", 20)]
-OVERLAP = {"T1": 12, "T2": 10, "T3": 30, "T4": 12}
+          "T3": "T3 Consequential actions", "T4": "T4 Recoverability", "T6": "T6 Plan-unit typing"}
+T1_SIZES, T2_SIZES, T4_SIZES = [10, 10, 10], [7, 7, 6], [10, 10, 10]
+T3_CATEGORIES = [("irreversible", 15), ("vcs.remote", 15), ("exec.install", 10), ("write.delete", 10), ("exec.test", 10)]
+T6_SIZES = {"structured": 50, "prose": 50}
+OVERLAP = {"T1": 10, "T2": 6, "T3": 20, "T4": 10, "T6": 30}
+HOW_TO = """HOW TO CODE ({coder})
+
+1. Open each HTML file in Chrome by double-clicking it. No internet, server or installation is needed.
+2. Enter your coder ID, {coder}, and press Start.
+3. Read the codebook first: press h, or click Codebook. Keep it open while you code if that helps.
+4. Code every item. Keys are shown on the buttons; [ and ] move back and forward, and
+   "First unfinished" jumps to the next item you have not completed. Work is saved in the browser
+   as you go, so you can close the file and come back later in the same browser.
+5. When a task is finished, press e (or Export CSV). The file downloads as <task>_{coder}.csv and
+   holds item IDs and your codes only.
+6. Send the CSV files back. They go in revision/coding/returns/.
+
+Tasks in this folder and an estimate of the time each takes:
+{tasks}
+
+Do not discuss items with the other coder until both of you have exported.
+"""
 READ_CHARS_PER_MIN = 1200
-_LOCAL = re.compile(r"(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s]+")
+_LOCAL = re.compile(r"(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s]+|(?<=-)(?:Users|home)-[A-Za-z0-9._]+")
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 
 
 def parse_args():
@@ -40,7 +61,9 @@ def parse_args():
 
 
 def scrub(text) -> str:
-    return _LOCAL.sub("~", str(text if text is not None and text == text else ""))
+    """Corpus text with home directories, encoded project paths and UUIDs replaced."""
+    t = _LOCAL.sub("~", str(text if text is not None and text == text else ""))
+    return _UUID.sub("<id>", t)
 
 
 def stratified(pool: pd.DataFrame, by: str, sizes: list[int], rng) -> pd.DataFrame:
@@ -67,7 +90,7 @@ def mark_overlap(df: pd.DataFrame, by: str, n: int, rng) -> pd.Series:
     return df.index.isin(chosen)
 
 
-def draw_samples(actions, reports, claims, seed):
+def draw_samples(actions, reports, claims, seed, plans=None):
     rng = np.random.default_rng(seed)
     n_act = actions.groupby("session_id").size().rename("n_actions")
     n_cl = claims.groupby("session_id").size().rename("n_claims")
@@ -76,11 +99,11 @@ def draw_samples(actions, reports, claims, seed):
 
     pool = base[base.n_claims > 0].copy()
     pool["report_tercile"] = tercile(pool.n_chars)
-    t1 = stratified(pool, "report_tercile", [14, 13, 13], rng).copy()
+    t1 = stratified(pool, "report_tercile", T1_SIZES, rng).copy()
     t1["overlap"] = mark_overlap(t1, "report_tercile", OVERLAP["T1"], rng)
 
     t1["log_tercile"] = tercile(t1.n_actions)
-    t2 = stratified(t1, "log_tercile", [10, 10, 10], rng).copy()
+    t2 = stratified(t1, "log_tercile", T2_SIZES, rng).copy()
     t2["overlap"] = mark_overlap(t2, "log_tercile", OVERLAP["T2"], rng)
 
     usable = actions[actions.session_id.isin(base.session_id)]
@@ -100,9 +123,18 @@ def draw_samples(actions, reports, claims, seed):
     taken = set(t1.session_id) | set(t2.session_id) | set(t3.session_id)
     rest = base[~base.session_id.isin(taken)].copy()
     rest["report_tercile"] = tercile(rest.n_chars)
-    t4 = stratified(rest, "report_tercile", [14, 13, 13], rng).copy()
+    t4 = stratified(rest, "report_tercile", T4_SIZES, rng).copy()
     t4["overlap"] = mark_overlap(t4, "report_tercile", OVERLAP["T4"], rng)
     out = {"T1": t1, "T2": t2, "T3": t3, "T4": t4}
+    if plans is not None and len(plans):
+        parts = []
+        for source, size in T6_SIZES.items():
+            g = plans[(plans.source == source) & plans.text.fillna("").str.strip().astype(bool)]
+            parts.append(g.loc[rng.choice(g.index, min(size, len(g)), replace=False)])
+        t6 = pd.concat(parts)[["session_id", "turn_number", "unit_index", "source", "text"]].reset_index(drop=True)
+        t6["overlap"] = mark_overlap(t6, "source", OVERLAP["T6"], rng)
+        t6 = t6.sample(frac=1, random_state=seed).reset_index(drop=True)
+        out["T6"] = t6
     for k, df in out.items():
         df.insert(0, "item_id", [f"{k}-{i:03d}" for i in range(1, len(df) + 1)])
         out[k] = df.reset_index(drop=True)
@@ -129,7 +161,7 @@ def build_items(samples, actions, reports, claims):
         return [{"id": f"c{int(c.claim_index)}", "text": scrub(c.text), "type": str(c.claim_type)}
                 for c in cl[sid].itertuples()]
 
-    items = {"T1": [], "T2": [], "T3": [], "T4": []}
+    items = {k: [] for k in samples}
     for r in samples["T1"].itertuples():
         items["T1"].append({"id": r.item_id, "report": scrub(rep[r.session_id]), "claims": claim_list(r.session_id)})
     for r in samples["T2"].itertuples():
@@ -143,13 +175,17 @@ def build_items(samples, actions, reports, claims):
                             "after": [_action(x) for x in g.iloc[pos + 1:pos + 4].itertuples()]})
     for r in samples["T4"].itertuples():
         items["T4"].append({"id": r.item_id, "report": scrub(rep[r.session_id])})
+    for r in samples.get("T6", pd.DataFrame()).itertuples():
+        items["T6"].append({"id": r.item_id, "text": scrub(r.text)})
     return items
 
 
 def minutes(task: str, item: dict) -> float:
     m = len(item.get("report", "")) / READ_CHARS_PER_MIN
     if task == "T1":
-        return m + 0.5 + 0.2 * len(item["claims"])
+        return m + 0.5 + 0.3 * len(item["claims"])
+    if task == "T6":
+        return 0.25 + len(item["text"]) / READ_CHARS_PER_MIN
     if task == "T2":
         n_act = sum(len(e["actions"]) for e in item["episodes"])
         return m + 0.75 * len(item["claims"]) + 0.025 * n_act + 0.1 * len(item["episodes"])
@@ -175,7 +211,7 @@ def main() -> int:
     seed = args.seed or cfg.run.seed
     out_dir = pathlib.Path(args.out)
     needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
-              DATA_PROCESSED / "claim_alignments_v2.parquet"]
+              DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"]
     run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo})
     for p in needed:
         if not p.exists():
@@ -185,27 +221,40 @@ def main() -> int:
         actions = pd.read_parquet(needed[0])
         spans = pd.read_parquet(needed[1])
         claims = pd.read_parquet(needed[2])
+        plans = pd.read_parquet(needed[3])
         reports = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].copy()
         st.detail(f"{len(reports):,} reports")
 
     with run.step("drawing samples") as st:
-        samples = draw_samples(actions, reports, claims, seed)
+        samples = draw_samples(actions, reports, claims, seed, plans)
         st.detail(", ".join(f"{k} {len(v)}" for k, v in samples.items()))
 
     with run.step("building items and tools") as st:
         items = build_items(samples, actions, reports, claims)
         (out_dir / "samples").mkdir(parents=True, exist_ok=True)
+        (out_dir / "returns").mkdir(parents=True, exist_ok=True)
+        dirs = {c: out_dir / f"for_{c}" for c in ("C1", "C2")}
+        for d in dirs.values():
+            d.mkdir(parents=True, exist_ok=True)
         rows = []
         for task, df in samples.items():
-            df.to_csv(out_dir / "samples" / f"{task}_sample.csv", index=False)
+            df.drop(columns=["text"], errors="ignore").to_csv(out_dir / "samples" / f"{task}_sample.csv", index=False)
             all_items = items[task]
             overlap_ids = set(df.loc[df.overlap, "item_id"])
             c2 = [i for i in all_items if i["id"] in overlap_ids]
-            run.wrote(write_tool(out_dir, task, "C1", all_items, args.demo))
-            run.wrote(write_tool(out_dir, task, "C2", c2, args.demo))
+            run.wrote(write_tool(dirs["C1"], task, "C1", all_items, args.demo))
+            run.wrote(write_tool(dirs["C2"], task, "C2", c2, args.demo))
             rows.append({"task": task, "n_items_C1": len(all_items), "n_items_C2": len(c2),
                          "minutes_C1": sum(minutes(task, i) for i in all_items),
                          "minutes_C2": sum(minutes(task, i) for i in c2)})
+        for coder, d in dirs.items():
+            lines = "\n".join(f"  {r['task']}_{coder}.html  {TITLES[r['task']]}: {r[f'n_items_{coder}']} items, "
+                              f"about {round(r[f'minutes_{coder}']):d} minutes" for r in rows)
+            (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(coder=coder, tasks=lines), encoding="utf-8")
+            with zipfile.ZipFile(out_dir / f"coding_{coder}.zip", "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(d.iterdir()):
+                    z.write(f, f"for_{coder}/{f.name}")
+            run.wrote(out_dir / f"coding_{coder}.zip")
         st.detail(f"{len(rows) * 2} HTML files")
 
     with run.step("writing outputs") as st:
@@ -215,7 +264,8 @@ def main() -> int:
                                                   "note": "minutes are planning estimates from item sizes"}},
                   OUT.json("coding_tool_summary.json"), run, manifest=run_manifest(run, cfg, inputs=needed))
         save_txt("\n".join(f"{r['task']}: C1 {r['n_items_C1']} items, {r['minutes_C1']:.0f} min; "
-                           f"C2 {r['n_items_C2']} items, {r['minutes_C2']:.0f} min" for r in rows),
+                           f"C2 {r['n_items_C2']} items, {r['minutes_C2']:.0f} min" for r in rows)
+                 + f"\ntotal: C1 {table.minutes_C1.sum():.0f} min, C2 {table.minutes_C2.sum():.0f} min",
                  OUT.txt("coding_tool_summary.txt"), run)
         st.detail("csv + json + txt")
 

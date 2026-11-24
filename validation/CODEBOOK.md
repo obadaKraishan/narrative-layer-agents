@@ -24,6 +24,24 @@ These rules are the authors' decisions. Coders apply them as written.
 
 Reads, searches, status checks and listings are routine.
 
+## Action types (T1 and T6)
+
+Give the type of action the unit is about, judged from its wording alone. Use the six types the analysis
+uses, so that human codes and the automatic typing can be compared directly.
+
+| Type | Covers |
+|---|---|
+| Read | reading, opening or inspecting files; searching, grepping, finding or listing; git status, diff, log or show |
+| Write | creating, editing, fixing, updating, renaming or deleting files or code; **commits, merges, rebases and stashes** |
+| Execute | running commands, scripts or servers; running tests; building, compiling or type-checking; linting; installing packages |
+| Network | fetching web pages or documentation, web searches, API calls; **pushing, and opening, commenting on or merging pull requests** |
+| Orchestrate | planning, task lists and to-do items, delegating to a sub-agent |
+| Other | anything else, including units that name no action |
+
+Commits count as Write and pushes or pull requests as Network, because that is how the log's tool calls are
+grouped. An outcome claim takes the type of the action that would establish it: "all tests pass" is Execute.
+When a unit names two actions, code the one it is mainly about and say so in the notes.
+
 ## Cases these rules do not settle
 
 Coders note these rather than deciding silently. The authors will settle them after the pilot items.
@@ -36,3 +54,6 @@ Coders note these rather than deciding silently. The authors will settle them af
 6. A network action that only fetched documentation, as against one with an external effect.
 7. A failed attempt that left no state change: the list covers failed attempts that changed state, and is silent on the rest.
 8. A conditional intention that was never triggered: it counts as a stated plan unit, but whether it should count against divergence is not addressed.
+9. A unit whose verb is generic ("handle", "address", "work on") with a file named: Write or Other.
+10. A structured to-do item that names a goal rather than an action ("Login works on mobile"): Other, or the type of the action it implies.
+11. A plan unit or claim that names two actions of different types ("read the config and update the parser"): which one to code.
