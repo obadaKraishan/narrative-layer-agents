@@ -17,7 +17,8 @@ __all__ = [
     "classify_legacy", "text_type", "text_type_rq3", "text_type_inflected", "fine_text_type",
     "TYPE_CUES", "RQ3_CUES", "INFLECTED_CUES", "FINE_CUES", "FINE_TYPES", "FINE_TO_COARSE",
     "PATH_RE", "classify_tool", "classify_shell", "split_segments", "annotate_actions",
-    "is_irreversible", "is_irreversible_tight", "is_irreversible_recall", "render_phrase",
+    "is_irreversible", "is_irreversible_paper", "is_irreversible_tight", "render_phrase",
+    "text_type_leftmost", "fine_text_type_leftmost", "target_tokens", "action_tokens", "TARGET_STOPLIST",
     "text_target", "action_target", "mapping_table", "command_tokens", "claim_tokens", "PRIORITY",
 ]
 
@@ -89,6 +90,59 @@ FINE_CUES: list[tuple[str, str]] = [
     (r"\b(plan\w*|track\w*|todo|task\w*|organi[sz]\w*)\b", "orchestrate"),
     (r"\b(ran|run\w*|execut\w+|start\w*|launch\w*|test\w*|make)\b", "exec.run"),
 ]
+
+_IRREGULAR = {"run": ("ran",), "write": ("wrote", "written"), "build": ("built",), "find": ("found",),
+              "make": ("made",), "read": ("read",), "set": ("set",), "put": ("put",)}
+
+
+def _forms(word: str) -> set[str]:
+    f = {word, word + "s", word + "es", word + "ed", word + "d", word + "ing", *_IRREGULAR.get(word, ())}
+    if word.endswith("e"):
+        f |= {word[:-1] + "ing", word[:-1] + "ed"}
+    if word.endswith("y"):
+        f |= {word[:-1] + "ies", word[:-1] + "ied"}
+    if re.search(r"[^aeiou][aeiou][bdgklmnprt]$", word):
+        f |= {word + word[-1] + "ed", word + word[-1] + "ing"}
+    return f
+
+
+def _words(*lemmas: str) -> str:
+    """Every inflected form of each lemma; only the first word of a phrase is inflected."""
+    forms = set()
+    for lemma in lemmas:
+        head, _, rest = lemma.partition(" ")
+        forms |= {f"{f} {rest}".strip() for f in _forms(head)}
+    return r"\b(?:" + "|".join(sorted((re.escape(f) for f in forms), key=len, reverse=True)) + r")\b"
+
+
+_RUN = _words("run", "rerun", "re-run", "execute")
+LEFTMOST_CUES: list[tuple[str, str]] = [
+    ("exec.test", _RUN + r".{0,40}\b(?:tests?|test suite|specs?|pytest|jest|vitest|mocha|rspec|phpunit|tox)\b"),
+    ("exec.test", r"\b(?:pytest|jest|vitest|rspec|phpunit)\b|\b(?:npm|yarn|pnpm|go|cargo) test\b"
+                  r"|\btests? (?:now )?(?:pass|passes|passed|passing|fail|fails|failed|failing)\b"),
+    ("exec.test", _words("test")),
+    ("vcs.remote", r"\b(?:git )?(?:push|pushes|pushed|pushing)\b|\bgh pr\b|\bpull requests?\b"
+                   r"|" + _words("open", "create") + r" (?:a |the )?(?:new )?(?:pr|pull request)\b"),
+    ("vcs.commit", r"\b(?:git )?(?:commit|commits|committed|committing)\b|" + _words("stash", "merge", "rebase")
+                   + r"|\bcherry-?pick\w*\b"),
+    ("exec.install", r"\b(?:pip|npm|yarn|pnpm|brew|apt|cargo|uv|poetry) (?:add|install)\b|" + _words("install")),
+    ("exec.lint", _words("lint") + r"|\blinter\b|\b(?:ruff|flake8|eslint|prettier|mypy|pylint)\b|\brun black\b"),
+    ("exec.build", _words("build", "compile", "typecheck", "type-check") + r"|\btsc\b"),
+    ("write.delete", _words("delete") + r"|\brm\b|" + _words("remove")
+                     + r".{0,30}\b(?:files?|director(?:y|ies)|folders?)\b"),
+    ("write.create", _words("create", "write", "add") + r".{0,30}\b(?:new )?(?:file|module|script|director(?:y|ies)|folder)\b"
+                     r"|\bnew file\b|" + _words("scaffold")),
+    ("read.vcs", r"\bgit (?:status|diff|log|show|blame)\b|\bcommit history\b"),
+    ("write.edit", _words("edit", "fix", "update", "modify", "change", "refactor", "implement", "rename",
+                          "replace", "patch", "add", "create", "write", "set", "put")),
+    ("read.search", _words("search", "grep", "find", "locate", "list")),
+    ("read.file", _words("read", "look at", "look", "inspect", "open", "examine", "review", "check")),
+    ("network", _words("fetch", "download", "request", "browse") + r"|\bcurl\b|\bwget\b|\bweb search\b"
+                r"|\bcall the api\b"),
+    ("orchestrate", _words("plan", "track", "organise", "organize") + r"|\btodos?\b|" + _words("task")),
+    ("exec.run", _RUN + "|" + _words("start", "launch", "make") + r"|\bnpm\b"),
+]
+_LEFTMOST = [(fine, re.compile(p, re.I)) for fine, p in LEFTMOST_CUES]
 
 FINE_TO_COARSE = {
     "read.file": "read", "read.search": "read", "read.vcs": "read",
@@ -197,6 +251,24 @@ def text_type_inflected(text: str | None) -> str:
 @functools.lru_cache(maxsize=500_000)
 def fine_text_type(text: str | None) -> str:
     return _first_cue(text, FINE_CUES)
+
+
+@functools.lru_cache(maxsize=500_000)
+def fine_text_type_leftmost(text: str | None) -> str:
+    """Primary fine text mapper: the leftmost cue wins, ties go to the more specific type."""
+    t = str(text or "")
+    best: tuple[int, str] | None = None
+    for fine, rx in _LEFTMOST:
+        m = rx.search(t)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), fine)
+    return best[1] if best else "other"
+
+
+@functools.lru_cache(maxsize=500_000)
+def text_type_leftmost(text: str | None) -> str:
+    """Primary coarse text mapper: the projection of the leftmost-cue fine type."""
+    return FINE_TO_COARSE[fine_text_type_leftmost(text)]
 
 
 def _strip_heredocs(cmd: str) -> str:
@@ -508,19 +580,24 @@ _TIGHT_AT_START = re.compile(
     r"^(rm\s+(-\S+\s+)*-[a-z]*[rf][a-z]*\b|rmdir\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*[fdx]"
     r"|git\s+push\b.*\s(--force\S*|-f)(\s|$)|truncate\s+-|dd\s+if=|mkfs\b|shutdown\b|kill\s+-9\b"
     r"|npm\s+publish\b|docker\s+rmi?\b)", re.I)
-_RECALL = re.compile(
+_FIXED = re.compile(
     r"\b(rm\s+-[a-z]*[rf][a-z]*\s|rmdir\b|git\s+(reset\s+--hard\b|clean\s+-[a-z]*[fdx]|push\s+(\S+\s+)*(--force\S*|-f)\b)"
     r"|drop\s+(table|database)\b|truncate\b|dd\s+if=|mkfs\b|shutdown\b|kill\s+-9\b|npm\s+publish\b"
     r"|docker\s+rmi?\b)", re.I)
 
 
-def is_irreversible(command: str | None) -> bool:
+def is_irreversible_paper(command: str | None) -> bool:
     """The submitted paper's regex, unchanged. It does not match `rm -rf`."""
     return bool(command) and DESTRUCTIVE_CMD.search(str(command)) is not None
 
 
+def is_irreversible(command: str | None) -> bool:
+    """The paper's alternatives with the flag and word-boundary errors corrected, so `rm -rf` matches."""
+    return bool(command) and _FIXED.search(str(command) + " ") is not None
+
+
 def is_irreversible_tight(command: str | None) -> bool:
-    """Regex anchored to command position within each shell segment."""
+    """The fixed alternatives anchored to command position within each shell segment."""
     if not command:
         return False
     for seg in split_segments(command):
@@ -528,11 +605,6 @@ def is_irreversible_tight(command: str | None) -> bool:
         if _TIGHT_AT_START.match(norm) or _TIGHT_ANYWHERE.search(seg):
             return True
     return False
-
-
-def is_irreversible_recall(command: str | None) -> bool:
-    """The paper's alternatives with the flag and word-boundary errors corrected."""
-    return bool(command) and _RECALL.search(str(command) + " ") is not None
 
 
 @functools.lru_cache(maxsize=500_000)
@@ -578,7 +650,8 @@ def mapping_table() -> list[dict[str, str]]:
     rows += [{"kind": "compound_priority", "from": str(i + 1), "to": k} for i, k in enumerate(PRIORITY)]
     rows += [{"kind": "tool_rule", "from": p, "to": k} for p, k in _TOOL_FINE]
     rows += [{"kind": "text_fine_cue", "from": p, "to": k} for p, k in FINE_CUES]
-    rows += [{"kind": "text_coarse_cue", "from": p, "to": k} for p, k in TYPE_CUES]
+    rows += [{"kind": "text_coarse_cue_legacy", "from": p, "to": k} for p, k in TYPE_CUES]
+    rows += [{"kind": "text_cue_primary", "from": p, "to": k} for k, p in LEFTMOST_CUES]
     rows += [{"kind": "neutral_shell_word", "from": w, "to": "no information"} for w in sorted(_NEUTRAL)]
     return rows
 
@@ -614,4 +687,60 @@ def claim_tokens(text: str | None, target: str | None) -> frozenset:
         out |= {t for t in (_usable_token(w) for w in span.split()) if t}
     if target is not None and str(target) not in ("", "None", "nan"):
         out |= {t for t in (_usable_token(w) for w in str(target).split()) if t}
+    return frozenset(out)
+
+
+TARGET_STOPLIST = frozenset(
+    "npm npx node python python3 pip pip3 git gh make bash sh zsh yarn pnpm bun cargo go docker uv poetry sudo cd "
+    "echo cat test tests file files code src main app lib data the".split())
+_HAS_EXT = re.compile(r"^[\w.@+-]*\w\.[a-z0-9]{1,8}$", re.I)
+
+
+def _target_rule(tok: str, from_path: bool) -> list[tuple[str, str]]:
+    tok = tok.strip().strip("`'\",:;()[]{}<>").rstrip("/").lower()
+    parts = [x for x in tok.split("/") if x and x not in (".", "..", "~")]
+    if not parts:
+        return []
+    base = parts[-1]
+    out = []
+    if _HAS_EXT.match(base):
+        out.append((base, "basename"))
+    if len(parts) > 1 or from_path:
+        segs = parts[:-1] + ([] if _HAS_EXT.match(base) else [base])
+        out += [(x, "path_segment") for x in segs if len(x) >= 4 and re.search(r"[a-z]", x)]
+    elif not _HAS_EXT.match(base) and len(base) >= 4 and base not in TARGET_STOPLIST and re.search(r"[a-z]", base):
+        out.append((base, "command_token"))
+    return out
+
+
+@functools.lru_cache(maxsize=300_000)
+def target_tokens(text: str | None, target: str | None) -> tuple[tuple[str, str], ...]:
+    """Strict-bound targets a claim names, each with the rule that admits it."""
+    raw = str(text or "")
+    cands = [(m, "/" in m) for m in PATH_RE.findall(raw)]
+    for span in re.findall(r"`([^`]+)`", raw):
+        cands += [(w, "/" in w) for w in span.split()]
+    if target is not None and str(target) not in ("", "None", "nan"):
+        cands += [(w, "/" in w) for w in str(target).split()]
+    seen: dict[str, str] = {}
+    for tok, is_path in cands:
+        for t, rule in _target_rule(tok, is_path):
+            seen.setdefault(t, rule)
+    return tuple(sorted(seen.items()))
+
+
+@functools.lru_cache(maxsize=300_000)
+def action_tokens(file_path: str | None, command: str | None) -> frozenset:
+    """Every basename, path segment and command word an action touches, lower case."""
+    out = set()
+    words = []
+    if file_path is not None and not (isinstance(file_path, float) and file_path != file_path):
+        words.append(str(file_path))
+    if command is not None and not (isinstance(command, float) and command != command):
+        for seg in split_segments(command):
+            words += _tokens(seg)
+    for w in words:
+        w = w.strip().strip("`'\",:;()[]{}<>").rstrip("/").lower()
+        parts = [x for x in w.split("/") if x and x not in (".", "..", "~")]
+        out |= set(parts)
     return frozenset(out)

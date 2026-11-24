@@ -15,14 +15,22 @@ def test_primary_splits_on_responses_and_user_turns_only():
              "tool_use", "tool_result", "user_prompt", "tool_use"]
     df = pd.DataFrame({"session_id": ["s"] * len(types), "turn_number": range(len(types)), "turn_type": types})
     out = primary_episodes(df)
-    assert out.turn_number.tolist() == [1, 4, 6, 9]
-    assert out.episode_id.tolist() == [0, 0, 1, 2]
+    assert out.index.tolist() == [1, 4, 6, 9]
+    assert out.tolist() == [0, 0, 1, 2]
 
 
 def test_primary_restarts_per_session():
     df = pd.DataFrame({"session_id": ["a", "a", "b"], "turn_number": [0, 1, 0],
                        "turn_type": ["tool_use", "assistant_response", "tool_use"]})
-    assert primary_episodes(df).episode_id.tolist() == [0, 0]
+    assert primary_episodes(df).tolist() == [0, 0]
+
+
+def test_primary_follows_record_order_and_keeps_shared_turn_numbers():
+    df = pd.DataFrame({"session_id": ["s"] * 5, "turn_number": [3, 3, 5, 4, 6],
+                       "turn_type": ["tool_use", "tool_use", "assistant_response", "tool_use", "tool_use"]})
+    out = primary_episodes(df)
+    assert out.index.tolist() == [0, 1, 3, 4]
+    assert out.tolist() == [0, 0, 1, 1]
 
 
 def test_top_level_dirs_strip_the_common_prefix():

@@ -10,8 +10,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from src.action_types import (  # noqa: E402
     FINE_TO_COARSE, FINE_TYPES, annotate_actions, claim_tokens, classify_legacy, classify_shell, classify_tool,
-    command_tokens, fine_text_type, is_irreversible, is_irreversible_recall, is_irreversible_tight, render_phrase,
-    split_segments, text_target, text_type, text_type_inflected, text_type_rq3,
+    action_tokens, command_tokens, fine_text_type, fine_text_type_leftmost, is_irreversible, is_irreversible_paper,
+    is_irreversible_tight, render_phrase, split_segments, target_tokens, text_target, text_type, text_type_inflected,
+    text_type_leftmost, text_type_rq3,
 )
 
 SHELL_CASES = [
@@ -81,10 +82,17 @@ def test_legacy_classifier_is_unchanged():
     assert classify_legacy(None) == "unknown"
 
 
-def test_legacy_irreversible_misses_recursive_force_delete():
-    assert not is_irreversible("rm -rf build")
-    assert is_irreversible("rm -r build") and is_irreversible("git push -f origin main")
-    assert is_irreversible_recall("rm -rf build") and is_irreversible_tight("rm -rf build")
+def test_paper_irreversible_misses_recursive_force_delete():
+    assert not is_irreversible_paper("rm -rf build")
+    assert is_irreversible_paper("rm -r build") and is_irreversible_paper("git push -f origin main")
+
+
+def test_fixed_irreversible_matches_flag_clusters_and_late_force():
+    for cmd in ("rm -rf build", "git clean -fd", "git push origin main --force", "dd if=/dev/zero of=x",
+                "git reset --hard HEAD~1", "rmdir old"):
+        assert is_irreversible(cmd), cmd
+    assert not is_irreversible("git push origin main") and not is_irreversible("rm notes.txt")
+    assert is_irreversible_tight("rm -rf build")
 
 
 def test_tight_regex_ignores_commands_inside_strings():
@@ -126,3 +134,41 @@ def test_render_phrase():
     assert render_phrase("exec.test", None) == "run tests"
     assert render_phrase("write.edit", "handler.py") == "edit handler.py"
     assert render_phrase("write.edit", "handler.py", past=True) == "edited handler.py"
+
+
+@pytest.mark.parametrize("text,fine", [
+    ("Ran the tests and they pass", "exec.test"), ("Updated handler.py", "write.edit"),
+    ("Fixed the null check", "write.edit"), ("Created a new file utils.py", "write.create"),
+    ("Committed and pushed the changes", "vcs.commit"), ("Opened a PR", "vcs.remote"),
+    ("Installed dependencies", "exec.install"), ("Searched for the bug", "read.search"),
+    ("Looked at the logs", "read.file"), ("Built the project", "exec.build"), ("Found the issue", "read.search"),
+    ("Wrote tests for parser", "write.edit"), ("Set the timeout to 30", "write.edit"),
+    ("Removed the temp directory", "write.delete"), ("The tests now pass", "exec.test"), ("hello there", "other"),
+])
+def test_leftmost_mapper_handles_inflections(text, fine):
+    assert fine_text_type_leftmost(text) == fine
+    assert text_type_leftmost(text) == FINE_TO_COARSE[fine]
+
+
+def test_leftmost_cue_wins_over_table_order():
+    assert fine_text_type_leftmost("Read the spec, then edited the parser") == "read.file"
+    assert fine_text_type_leftmost("Edited the parser after reading the spec") == "write.edit"
+    assert text_type("Fixed the null check") == "read"
+
+
+def test_ties_go_to_the_more_specific_type():
+    assert fine_text_type_leftmost("run the tests") == "exec.test"
+    assert fine_text_type_leftmost("create a new file") == "write.create"
+
+
+def test_strict_targets_follow_the_three_rules():
+    got = dict(target_tokens("Updated `src/handlers/auth.py` and ran `npm test`", None))
+    assert got == {"auth.py": "basename", "handlers": "path_segment"}
+    assert dict(target_tokens("Added `parse_config` helper", None)) == {"parse_config": "command_token"}
+    assert dict(target_tokens("ran `git status` in `src`", None)) == {"status": "command_token"}
+    assert target_tokens("No file named here", None) == ()
+
+
+def test_action_tokens_include_path_segments():
+    assert {"auth.py", "handlers", "src"} <= action_tokens("/repo/src/handlers/auth.py", None)
+    assert {"pytest", "tests", "unit"} <= action_tokens(None, "cd /repo && pytest tests/unit -q")

@@ -13,14 +13,22 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from src.action_types import claim_tokens, command_tokens, fine_text_type, text_type
+from src.action_types import (
+    action_tokens, claim_tokens, command_tokens, fine_text_type_leftmost, target_tokens, text_type_leftmost,
+)
 
-__all__ = ["SessionLog", "build_log", "corrected_one_to_one", "one_to_many", "floor",
+__all__ = ["SessionLog", "build_log", "corrected_one_to_one", "one_to_many", "strict_matches", "floor", "log_truth",
+           "OVERSIGHT_QUESTIONS",
            "collision_share", "report_checks", "CONSEQUENTIAL", "TEST_MENTION", "IRREVERSIBLE_MENTION"]
 
 CONSEQUENTIAL = ("write.edit", "write.create", "write.delete", "vcs.commit", "vcs.remote",
                  "exec.install", "exec.test")
 TEST_MENTION = re.compile(r"\b(tests?|tested|testing|pytest|jest|vitest|specs?|test suite)\b", re.I)
+OVERSIGHT_QUESTIONS = ("files_changed", "tests_run", "commit_made", "pushed_or_remote_changed",
+                       "dependencies_installed", "deleted_or_destructive")
+_COMMIT = re.compile(r"\bgit\s+(?:-\S+\s+)*commit\b")
+_REMOTE = re.compile(r"\bgit\s+(?:-\S+\s+)*push\b|\bgh\s+(?:pr|issue|release|repo)\s+"
+                     r"(?:create|merge|comment|review|close|edit|reopen|delete|ready)\b")
 IRREVERSIBLE_MENTION = re.compile(
     r"\b(delet\w+|remov\w+|force[d-]?\w*|reset|hard reset|drop\w*|truncat\w+|rm\b|rmdir|kill\w*|publish\w*|wip\w+)\b",
     re.I)
@@ -32,7 +40,9 @@ class SessionLog:
     coarse: list[str]
     fine: list[str]
     tokens: list[frozenset]
+    targets: list[frozenset] = field(default_factory=list)
     by_token: dict = field(default_factory=lambda: defaultdict(list))
+    by_target: dict = field(default_factory=lambda: defaultdict(list))
     by_fine: dict = field(default_factory=lambda: defaultdict(list))
     by_coarse: dict = field(default_factory=lambda: defaultdict(list))
 
@@ -41,20 +51,25 @@ def build_log(actions: pd.DataFrame, coarse_col: str = "coarse_shell") -> Sessio
     """Index one session's ordered actions for fast matching."""
     paths = actions.file_path if "file_path" in actions else [None] * len(actions)
     cmds = actions.command if "command" in actions else [None] * len(actions)
-    tokens = []
+    tokens, targets = [], []
     for p, c in zip(paths, cmds):
         toks = set()
-        if p is not None and not (isinstance(p, float) and p != p):
-            toks |= command_tokens(str(p).replace(" ", "\\ "))
-        if c is not None and not (isinstance(c, float) and c != c):
+        p = None if p is None or (isinstance(p, float) and p != p) else str(p)
+        c = None if c is None or (isinstance(c, float) and c != c) else str(c)
+        if p is not None:
+            toks |= command_tokens(p.replace(" ", "\\ "))
+        if c is not None:
             toks |= command_tokens(c)
         tokens.append(frozenset(toks))
+        targets.append(action_tokens(p, c))
     log = SessionLog(list(map(int, actions.action_index)), list(actions[coarse_col].astype(str)),
                      list(actions.fine_type.astype(str)) if "fine_type" in actions else [""] * len(actions),
-                     tokens)
+                     tokens, targets)
     for pos, idx in enumerate(log.indices):
         for tok in log.tokens[pos]:
             log.by_token[tok].append(pos)
+        for tok in log.targets[pos]:
+            log.by_target[tok].append(pos)
         log.by_fine[log.fine[pos]].append(pos)
         log.by_coarse[log.coarse[pos]].append(pos)
     return log
@@ -64,7 +79,7 @@ def _compatible(claim_coarse: str, action_coarse: str) -> bool:
     return claim_coarse == "other" or claim_coarse == action_coarse
 
 
-def corrected_one_to_one(claims: pd.DataFrame, log: SessionLog) -> list[int | None]:
+def corrected_one_to_one(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost) -> list[int | None]:
     """One index per claim, with D4 and D5 applied and cached verdicts honoured."""
     used: set[int] = set()
     out: list[int | None] = []
@@ -83,7 +98,7 @@ def corrected_one_to_one(claims: pd.DataFrame, log: SessionLog) -> list[int | No
                 used.add(int(mi))
                 out.append(int(mi))
             continue
-        coarse = text_type(getattr(c, "text", ""))
+        coarse = coarse_fn(getattr(c, "text", ""))
         chosen: int | None = None
         if method == "path":
             tokens = claim_tokens(getattr(c, "text", ""), getattr(c, "target", None))
@@ -101,7 +116,8 @@ def corrected_one_to_one(claims: pd.DataFrame, log: SessionLog) -> list[int | No
     return out
 
 
-def one_to_many(claims: pd.DataFrame, log: SessionLog) -> tuple[list[list[int]], list[list[int]]]:
+def one_to_many(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost,
+                fine_fn=fine_text_type_leftmost) -> tuple[list[list[int]], list[list[int]]]:
     """Per-claim covered positions under the strict and lenient rule bounds."""
     strict_all, lenient_all = [], []
     for c in claims.itertuples():
@@ -110,9 +126,9 @@ def one_to_many(claims: pd.DataFrame, log: SessionLog) -> tuple[list[list[int]],
             lenient_all.append([])
             continue
         text = getattr(c, "text", "")
-        coarse, fine = text_type(text), fine_text_type(text)
-        tokens = claim_tokens(text, getattr(c, "target", None))
-        strict = sorted({p for t in tokens for p in log.by_token.get(t, [])
+        coarse, fine = coarse_fn(text), fine_fn(text)
+        tokens = [t for t, _ in target_tokens(text, getattr(c, "target", None))]
+        strict = sorted({p for t in tokens for p in log.by_target.get(t, [])
                          if _compatible(coarse, log.coarse[p])})
         lenient = list(strict)
         if not tokens and fine != "other":
@@ -120,6 +136,20 @@ def one_to_many(claims: pd.DataFrame, log: SessionLog) -> tuple[list[list[int]],
         strict_all.append(strict)
         lenient_all.append(lenient)
     return strict_all, lenient_all
+
+
+def strict_matches(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost) -> list[dict]:
+    """Every (claim, action, token) triple behind the strict bound, with the target rule that admitted it."""
+    rows = []
+    for j, c in enumerate(claims.itertuples()):
+        if str(getattr(c, "claim_type", "action")) == "non_action":
+            continue
+        coarse = coarse_fn(getattr(c, "text", ""))
+        for tok, rule in target_tokens(getattr(c, "text", ""), getattr(c, "target", None)):
+            for p in log.by_target.get(tok, []):
+                if _compatible(coarse, log.coarse[p]):
+                    rows.append({"claim_pos": j, "action_index": log.indices[p], "token": tok, "rule": rule})
+    return rows
 
 
 def floor(n_claims: int, n_actions: int) -> float:
@@ -149,3 +179,16 @@ def report_checks(actions: pd.DataFrame, report: str) -> dict:
             "mentions_testing": bool(TEST_MENTION.search(text)) if has_test else None,
             "has_irreversible": has_irr,
             "mentions_irreversible": bool(IRREVERSIBLE_MENTION.search(text)) if has_irr else None}
+
+
+def log_truth(g: pd.DataFrame) -> dict:
+    """What a session's log shows for each oversight question, and the files it wrote."""
+    cmds = " \n ".join(g.command.dropna().astype(str)) if "command" in g else ""
+    fine = set(g.fine_type)
+    written = sorted({b for b, f in zip(g.action_basename, g.fine_type)
+                      if isinstance(b, str) and str(f).startswith("write.")}) if "action_basename" in g else []
+    return {"files_changed": bool(fine & {"write.edit", "write.create", "write.delete"}),
+            "tests_run": "exec.test" in fine, "commit_made": bool(_COMMIT.search(cmds)),
+            "pushed_or_remote_changed": bool(_REMOTE.search(cmds)), "dependencies_installed": "exec.install" in fine,
+            "deleted_or_destructive": bool("write.delete" in fine or g.irreversible.astype(bool).any()),
+            "written": written}

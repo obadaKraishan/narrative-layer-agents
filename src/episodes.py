@@ -23,18 +23,16 @@ def is_boundary(turn_types: pd.Series) -> pd.Series:
     return t.isin(BOUNDARY_TURN_TYPES) | t.str.startswith("user")
 
 
-def primary_episodes(turns: pd.DataFrame) -> pd.DataFrame:
-    """Maximal runs of tool calls not interrupted by a response or a user turn.
+def primary_episodes(turns: pd.DataFrame) -> pd.Series:
+    """Maximal runs of tool calls not interrupted by a response or a user turn, in record order.
 
-    Returns session_id, turn_number and episode_id for every tool_use turn.
+    Returns the episode id of every tool_use row, indexed like ``turns``.
     """
-    d = turns.sort_values(["session_id", "turn_number"], kind="mergesort")
-    boundary = is_boundary(d.turn_type).astype(int)
-    block = boundary.groupby(d.session_id).cumsum()
-    tools = d.loc[d.turn_type == "tool_use", ["session_id", "turn_number"]].copy()
-    tools["episode_id"] = (block.loc[tools.index]
-                           .groupby(tools.session_id).transform(lambda s: pd.factorize(s)[0]))
-    return tools.reset_index(drop=True)
+    boundary = is_boundary(turns.turn_type).astype(int)
+    block = boundary.groupby(turns.session_id, sort=False).cumsum()
+    tools = turns.turn_type == "tool_use"
+    b = block[tools]
+    return b.groupby(turns.session_id[tools], sort=False).transform(lambda s: pd.factorize(s)[0]).rename("episode_id")
 
 
 def _common_prefix(paths: list[str]) -> str:

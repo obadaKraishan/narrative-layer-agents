@@ -11,6 +11,7 @@ import csv
 import datetime as _dt
 import hashlib
 import json
+import re
 import os
 import pathlib
 import platform
@@ -63,6 +64,15 @@ class JSONEncoder(json.JSONEncoder):
 
 
 # atomic writing
+
+_HOME = re.compile(r"(?:/Users|/home|/Volumes|/mnt/[a-z]/Users)/[^/\s'\"]+|[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s'\"]+"
+                   r"|(?<=-)(?:Users|home)-[A-Za-z0-9._]+", re.I)
+
+
+def redact_paths(text: Any) -> str:
+    """Corpus text with home-directory and volume prefixes replaced, for anything written to outputs."""
+    return _HOME.sub("~", str(text))
+
 
 def atomic_write(path: pathlib.Path | str, text: str, encoding: str = "utf-8") -> pathlib.Path:
     """Write via a temporary sibling then rename. Never leaves a partial file."""
