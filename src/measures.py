@@ -348,8 +348,13 @@ def compute(t: Tables, spec: Spec, seqs: Sequences | None = None) -> pd.DataFram
     return out
 
 
-def session_repo(actions: pd.DataFrame) -> pd.Series:
-    return actions.groupby("session_id").repo_id.first()
+def session_repo(actions: pd.DataFrame, sessions: pd.DataFrame | None = None) -> pd.Series:
+    """Repository per session: the sessions table's canonical id where present, else the action table's."""
+    repo = actions.groupby("session_id").repo_id.first()
+    if sessions is not None and len(sessions):
+        canon = sessions.dropna(subset=["repo_id"]).set_index("session_id").repo_id
+        repo = canon.combine_first(repo)
+    return repo
 
 
 def omission_one_to_one(t: Tables, spec: Spec, divergence_sessions: set) -> pd.DataFrame:

@@ -103,7 +103,8 @@ def main() -> int:
 
     with run.step("loading tables", total=5) as st:
         t = load_tables(DATA_INTERIM, DATA_PROCESSED)
-        repo = session_repo(t.actions)
+        sp_ = DATA_RAW / "swechat" / "sessions.parquet"
+        repo = session_repo(t.actions, pd.read_parquet(sp_, columns=["session_id", "repo_id"]) if sp_.exists() else None)
         st.detail(f"{fmt_int(len(t.actions))} actions")
 
     with run.step("mapper calibration") as st:

@@ -170,7 +170,8 @@ def main() -> int:
 
     with run.step("loading tables", total=4) as st:
         t = load_tables(DATA_INTERIM, DATA_PROCESSED)
-        repo = session_repo(t.actions)
+        sp_ = DATA_RAW / "swechat" / "sessions.parquet"
+        repo = session_repo(t.actions, pd.read_parquet(sp_, columns=["session_id", "repo_id"]) if sp_.exists() else None)
         sub = set(pd.read_csv(ADJUDICATED).session_id) if ADJUDICATED.exists() else None
         sp = DATA_RAW / "swechat" / "sessions.parquet"
         population = set(pd.read_parquet(sp, columns=["session_id"]).session_id) if sp.exists() else None
