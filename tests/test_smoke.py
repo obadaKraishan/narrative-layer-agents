@@ -1,6 +1,7 @@
 """Tests for paths, configuration, logging, IO and repository hygiene."""
 
 import json
+import os
 import pathlib
 import sys
 
@@ -25,8 +26,10 @@ class TestPaths:
             assert (paths.REPO_ROOT / marker).exists(), f"{marker} missing from repo root"
 
     def test_every_declared_directory_is_inside_the_repo(self):
-        for d in (paths.DATA_RAW, paths.DATA_INTERIM, paths.DATA_PROCESSED,
-                  paths.DATA_CACHE, paths.LOGS_DIR):
+        dirs = [paths.LOGS_DIR]
+        if not os.environ.get("NLA_DATA_DIR"):
+            dirs += [paths.DATA_RAW, paths.DATA_INTERIM, paths.DATA_PROCESSED, paths.DATA_CACHE]
+        for d in dirs:
             assert paths.REPO_ROOT in d.parents, f"{d} escapes the repo root"
 
     def test_find_repo_root_is_stable_from_anywhere(self):
