@@ -38,3 +38,8 @@ def test_minutes_grow_with_item_size():
     small = {"report": "x" * 100, "claims": [{}]}
     large = {"report": "x" * 5000, "claims": [{}] * 5}
     assert tools.minutes("T1", large) > tools.minutes("T1", small) > 0
+
+
+def test_bad_unit_codes_parse_or_flag():
+    assert tools._bad_units("1,2,3") == [1, 2, 3] and tools._bad_units(float("nan")) == [] and tools._bad_units("") == []
+    assert tools._bad_units("y") is None

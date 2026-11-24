@@ -65,3 +65,36 @@ def test_cap_is_enforced_cumulatively():
     check_cap(1.0, 0.5, 2.0, "job")
     with pytest.raises(SpendCapExceeded):
         check_cap(1.6, 0.5, 2.0, "job")
+
+
+def test_reweighting_reproduces_the_september_design():
+    from src.stats_utils import stratified_weighted_agreement
+    strata = ["supported"] * 33 + ["partial"] * 33 + ["unsupported"] * 33
+    hand = np.array([True] * 13 + [False] * 20 + [True] * 16 + [False] * 17 + [True] * 7 + [False] * 26)
+    adj = np.array([s != "unsupported" for s in strata])
+    r = stratified_weighted_agreement(hand, adj, strata, {"supported": 444, "partial": 3522, "unsupported": 6843},
+                                      n_boot=200)
+    assert r["unweighted"]["kappa"]["estimate"] == pytest.approx(0.185, abs=1e-3)
+    w = r["weighted"]
+    assert w["share_b"]["estimate"] == pytest.approx(0.367, abs=1e-3)
+    assert w["share_a"]["estimate"] == pytest.approx(0.308, abs=1e-3)
+    assert w["agreement"]["estimate"] == pytest.approx(0.673, abs=1e-3)
+    assert w["kappa"]["estimate"] == pytest.approx(0.272, abs=1e-3)
+    lo, hi = w["kappa"]["ci"]
+    assert lo < 0.272 < hi
+
+
+def test_subset_keeps_its_sampling_weights():
+    from src.stats_utils import stratified_weighted_agreement
+    strata = np.array(["a", "a", "b", "b"])
+    hand, adj = np.array([True, False, True, True]), np.array([True, True, False, False])
+    r = stratified_weighted_agreement(hand[:3], adj[:3], strata[:3], {"a": 1, "b": 3}, n_boot=50,
+                                      sample_shares={"a": 0.5, "b": 0.5})
+    assert r["weighted"]["share_a"]["estimate"] == pytest.approx((0.25 / 0.5 * 1 + 0.75 / 0.5 * 1) / (0.5 + 0.5 + 1.5))
+
+
+def test_wilson_interval():
+    from src.stats_utils import wilson_ci
+    lo, hi = wilson_ci(7, 40)
+    assert lo == pytest.approx(0.0875, abs=1e-3) and hi == pytest.approx(0.3195, abs=1e-3)
+    assert all(np.isnan(wilson_ci(0, 0)))

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -17,9 +18,9 @@ from src.apa_report import APAReport, EffectSize                    # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
-from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, rel    # noqa: E402
+from src.paths import DATA_DIR, DATA_INTERIM, DATA_PROCESSED, Outputs, rel  # noqa: E402
 from src.plotting import save, style                                # noqa: E402
-from src.stats_utils import kappa_ci, kappa_from_labels             # noqa: E402
+from src.stats_utils import kappa_ci, kappa_from_labels, stratified_weighted_agreement  # noqa: E402
 
 OUT = Outputs(__file__)
 SHEET = OUT.csv("adjudication_coding_sheet.csv")
@@ -30,6 +31,8 @@ def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--score-sheet", action="store_true",
                     help="score the original coding sheet with the corrected kappa interval")
+    ap.add_argument("--september", action="store_true",
+                    help="score the September coding sheet: verdict mix, reweighting, D3 split, recurrence")
     ap.add_argument("--kappa-check", action="store_true",
                     help="only recompute kappa from the matrix reported in the paper; reads no data")
     ap.add_argument("--seed", type=int, default=None)
@@ -234,6 +237,105 @@ def build_report(cfg, run, plan_res, adj_res, args) -> APAReport:
     return rep
 
 
+def _september_mix(report: str) -> dict:
+    """Model-decided verdict counts and the commission rate from September's alignment report."""
+    counts = {k: int(v.replace(",", "")) for k, v in re.findall(r"llm_(supported|partial|unsupported)\s+([\d,]+)", report)}
+    m = re.search(r"commission rate\s+([\d.]+)%", report)
+    return {"counts": counts, "commission": float(m.group(1)) / 100 if m else None}
+
+
+def september(cfg, run) -> int:
+    """Section 1c of Round 3: the September adjudication sheet against the rerun and the population."""
+    sept = DATA_DIR / "september"
+    sheet_p, report_p = sept / "adjudication_coding_sheet.csv", sept / "alignment_report.txt"
+    for p in (sheet_p, report_p, DATA_PROCESSED / "claim_alignments.parquet"):
+        if not p.exists():
+            run.fail(f"{rel(p)} not found", "unzip the September outputs into the data folder's september/")
+    seed, n_boot = cfg.run.seed, cfg.stats.bootstrap_resamples
+    with run.step("verdict mix", total=4) as st:
+        mix = _september_mix(report_p.read_text())
+        total = sum(mix["counts"].values())
+        cal = pd.read_parquet(DATA_PROCESSED / "claim_alignments.parquet")
+        adj_p = DATA_PROCESSED / "adjudication_sample_1000.csv"
+        sub = cal[cal.session_id.isin(set(pd.read_csv(adj_p).session_id))] if adj_p.exists() else cal.iloc[0:0]
+        rerun = sub.match_method.astype(str).str.extract(r"^llm_(\w+)$")[0].value_counts().to_dict()
+        r_total = sum(rerun.values())
+        mix_rows = [{"verdict": v, "september_n": mix["counts"].get(v, 0),
+                     "september_share": mix["counts"].get(v, 0) / total if total else None,
+                     "rerun_n": int(rerun.get(v, 0)), "rerun_share": rerun.get(v, 0) / r_total if r_total else None}
+                    for v in ("supported", "partial", "unsupported")]
+        commission = {"september": mix["commission"],
+                      "rerun_adjudicated_1000": float(1 - sub.supported.astype(float).mean()) if len(sub) else None}
+        st.detail(f"{total:,} September model-decided claims")
+    with run.step("reweighting the sheet") as st:
+        s = pd.read_csv(sheet_p)
+        s = s[s.your_verdict_binary.astype(str).str.lower().isin(["supported", "unsupported"])]
+        hand = s.your_verdict_binary.str.lower().eq("supported").to_numpy()
+        stratum = s.llm_verdict.str.lower()
+        adj = stratum.isin(["supported", "partial"]).to_numpy()
+        pop = {k: mix["counts"][k] for k in ("supported", "partial", "unsupported")}
+        whole = stratified_weighted_agreement(hand, adj, stratum, pop, n_boot=n_boot, seed=seed)
+        unweighted_kappa = kappa_from_labels(np.where(hand, "supported", "unsupported"),
+                                             np.where(adj, "supported", "unsupported"), ["supported", "unsupported"],
+                                             n_boot=n_boot, seed=seed)
+        sample_shares = {k: float((stratum == k).mean()) for k in pop}
+        st.detail(f"kappa {whole['unweighted']['kappa']['estimate']:.3f} unweighted, "
+                  f"{whole['weighted']['kappa']['estimate']:.3f} weighted")
+    with run.step("D3 split by session length") as st:
+        acts = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet", columns=["session_id"])
+        n_act = s.session_id.map(acts.groupby("session_id").size()).to_numpy()
+        cells = []
+        for label, mask in (("at most 12 actions", n_act <= 12), ("more than 12 actions", n_act > 12)):
+            r = stratified_weighted_agreement(hand[mask], adj[mask], stratum[mask], pop, n_boot=n_boot, seed=seed,
+                                              sample_shares=sample_shares)
+            cells.append({"cell": label, "n": int(mask.sum()), "by_stratum": r["strata"], **{
+                f"{w}_{k}": r[w][k]["estimate"] for w in ("unweighted", "weighted") for k in ("agreement", "kappa")},
+                **{f"{w}_{k}_ci": r[w][k]["ci"] for w in ("unweighted", "weighted") for k in ("agreement", "kappa")}})
+        st.detail(" / ".join(f"{c['cell']}: {c['n']}" for c in cells))
+    with run.step("recurrence and outputs") as st:
+        units = pd.read_parquet(DATA_INTERIM / "claim_units.parquet", columns=["session_id", "text"])
+        same = set(zip(units.session_id, units.text.astype(str)))
+        anywhere = set(units.text.astype(str))
+        sheet_all = pd.read_csv(sheet_p)
+        rec = {"n_claims": len(sheet_all),
+               "verbatim_in_same_session": int(sum((a, str(t)) in same for a, t in zip(sheet_all.session_id, sheet_all.text))),
+               "verbatim_anywhere": int(sum(str(t) in anywhere for t in sheet_all.text))}
+        res = {"verdict_mix": mix_rows, "commission": commission, "sampling_design":
+               "draw_coding_sheet at the baseline commit takes n // 3 claims from each adjudicator verdict",
+               "sheet": {"n": int(len(s)), "unweighted": whole["unweighted"], "unweighted_kappa_ci": {
+                   "bootstrap": unweighted_kappa["ci_bootstrap"], "analytic": unweighted_kappa["ci_analytic"]},
+                   "confusion_hand_rows_adjudicator_columns": unweighted_kappa["confusion"]},
+               "reweighted": whole, "d3_split": cells, "recurrence": rec}
+        rows = [{"analysis": "unweighted", "statistic": k, "estimate": v["estimate"], "ci_low": v["ci"][0],
+                 "ci_high": v["ci"][1], "n": len(s)} for k, v in whole["unweighted"].items()]
+        rows += [{"analysis": "reweighted to the verdict mix", "statistic": k, "estimate": v["estimate"],
+                  "ci_low": v["ci"][0], "ci_high": v["ci"][1], "n": len(s)} for k, v in whole["weighted"].items()]
+        for c in cells:
+            for w in ("unweighted", "weighted"):
+                for k in ("agreement", "kappa"):
+                    rows.append({"analysis": f"{c['cell']}, {w}", "statistic": k, "estimate": c[f"{w}_{k}"],
+                                 "ci_low": c[f"{w}_{k}_ci"][0], "ci_high": c[f"{w}_{k}_ci"][1], "n": c["n"]})
+        save_csv(pd.DataFrame(rows), OUT.csv("september_validation.csv"), run)
+        save_csv(pd.DataFrame(mix_rows), OUT.csv("september_verdict_mix.csv"), run)
+        save_json(res, OUT.json("september_validation.json"), run, manifest=run_manifest(run, cfg, inputs=[sheet_p]))
+        from src.io_utils import save_txt
+        L = ["SEPTEMBER ADJUDICATION SHEET", "", "verdict mix among model-decided claims (September | rerun on 1,000 sessions)"]
+        L += [f"  {r['verdict']:<12} {r['september_n']:>6,} {r['september_share']:.3f} | {r['rerun_n']:>5,} {r['rerun_share']:.3f}"
+              for r in mix_rows]
+        L += [f"  commission: September {commission['september']:.3f}, rerun {commission['rerun_adjudicated_1000']:.3f}", "",
+              f"  sampling: {res['sampling_design']}", ""]
+        L += [f"  {r['analysis']:<42} {r['statistic']:<10} {r['estimate']:.3f} [{r['ci_low']:.3f}, {r['ci_high']:.3f}] n={r['n']}"
+              for r in rows]
+        L += ["", f"  recurrence: {rec['verbatim_in_same_session']} of {rec['n_claims']} claim texts recur verbatim in the "
+                  f"same session, {rec['verbatim_anywhere']} anywhere"]
+        save_txt("\n".join(L), OUT.txt("september_validation.txt"), run)
+        st.detail("csv + json + txt")
+    run.summary({"weighted kappa": f"{whole['weighted']['kappa']['estimate']:.3f}",
+                 "unweighted kappa": f"{whole['unweighted']['kappa']['estimate']:.3f}"})
+    run.done()
+    return 0
+
+
 def kappa_check(cfg, run) -> int:
     """D9: the interval for the matrix reported in the paper. Reads no data."""
     res = kappa_ci(REPORTED_MATRIX, n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
@@ -263,6 +365,9 @@ def main() -> int:
     if args.kappa_check:
         run.config_block({"mode": "kappa from the reported matrix"})
         return kappa_check(cfg, run)
+    if args.september:
+        run.config_block({"mode": "September coding sheet", "seed": seed})
+        return september(cfg, run)
     run.config_block({"seed": seed, "mode": "score sheet" if args.score_sheet else "validate"})
 
     with run.step("A: plan extraction vs the structured gold set", total=4) as st:

@@ -18,14 +18,16 @@ import pandas as pd  # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
-from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, REPO_ROOT, rel  # noqa: E402
+from src.llm_client import LLMClient                                # noqa: E402
+from src.paths import DATA_DIR, DATA_INTERIM, DATA_PROCESSED, Outputs, PROMPTS_DIR, REPO_ROOT, rel  # noqa: E402
 
 OUT = Outputs(__file__)
 HERE = pathlib.Path(__file__).resolve().parent
 TEMPLATE = HERE / "templates" / "coding_tool.html"
 CODEBOOK = HERE / "CODEBOOK.md"
 TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
-          "T3": "T3 Consequential actions", "T4": "T4 Recoverability", "T6": "T6 Plan-unit typing"}
+          "T3": "T3 Consequential actions", "T4": "T4 Recoverability", "T5": "T5 Plan recount and re-code",
+          "T6": "T6 Plan-unit typing"}
 T1_SIZES, T2_SIZES, T4_SIZES = [10, 10, 10], [7, 7, 6], [10, 10, 10]
 T3_CATEGORIES = [("irreversible", 15), ("vcs.remote", 15), ("exec.install", 10), ("write.delete", 10), ("exec.test", 10)]
 T6_SIZES = {"structured": 50, "prose": 50}
@@ -57,6 +59,9 @@ def parse_args():
     ap.add_argument("--out", default=str(REPO_ROOT / "revision" / "coding"))
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--demo", action="store_true", help="mark the tools as built from demo data")
+    ap.add_argument("--t5-only", action="store_true",
+                    help="build only T5 from the September plan codes; leaves every other sample untouched")
+    ap.add_argument("--redraw", action="store_true", help="replace samples that already exist")
     return ap.parse_args()
 
 
@@ -180,12 +185,76 @@ def build_items(samples, actions, reports, claims):
     return items
 
 
+def _bad_units(value) -> list[int] | None:
+    """September's bad-unit list as unit numbers, or None when the code is not a list."""
+    if value is None or (isinstance(value, float) and value != value) or str(value).strip() in ("", "nan"):
+        return []
+    try:
+        return [int(x) for x in str(value).split(",")]
+    except ValueError:
+        return None
+
+
+def plan_carryover(cfg) -> pd.DataFrame:
+    """Each September-coded span's re-extracted units, read from the cache, and what T5 must ask about it."""
+    sept = pd.read_csv(DATA_DIR / "september" / "plan_coding_completed.csv", dtype={"missed": str})
+    client = LLMClient(cfg.llm.extractor_snapshot, cfg)
+    head, _, tail = (PROMPTS_DIR / "plan_extraction.txt").read_text().partition("\nUSER\n")
+    system, tpl = head.replace("SYSTEM\n", "", 1).strip(), tail.strip()
+    rows = []
+    for r in sept.itertuples():
+        res = client.complete(tpl.replace("{PROSE}", str(r.prose)[:6000]), system, cache_only=True)
+        parsed = None if res.error else res.json()
+        now = ([str(i["text"])[:300] for i in parsed if isinstance(i, dict) and i.get("text")]
+               if isinstance(parsed, list) else None)
+        old = json.loads(r.units)
+        bad = _bad_units(r.bad_units)
+        status = "cache miss" if now is None else "identical" if now == old else "changed"
+        mode = ("recode" if status == "changed" or bad is None else
+                "recount" if str(r.missed).strip().lower() == "y" else "carried")
+        rows.append({"session_id": r.session_id, "turn_number": int(r.turn_number), "status": status, "mode": mode,
+                     "september_missed": str(r.missed).strip().lower(), "september_bad_units": r.bad_units,
+                     "n_units_september": len(old), "n_units_now": len(now or []),
+                     "units_now": json.dumps(now if now is not None else old), "units_september": r.units,
+                     "prose": r.prose})
+    return pd.DataFrame(rows)
+
+
+def build_t5(run, cfg, out_dir: pathlib.Path) -> dict:
+    table = plan_carryover(cfg)
+    queue = table[table["mode"] != "carried"].reset_index(drop=True)
+    queue.insert(0, "item_id", [f"T5-{i:03d}" for i in range(1, len(queue) + 1)])
+    items = [{"id": r.item_id, "mode": r.mode, "report": scrub(r.prose),
+              "units": [scrub(u) for u in json.loads(r.units_now)]} for r in queue.itertuples()]
+    (out_dir / "samples").mkdir(parents=True, exist_ok=True)
+    table.drop(columns=["prose"]).to_csv(out_dir / "samples" / "plan_carryover.csv", index=False)
+    queue.drop(columns=["prose", "units_september"]).assign(overlap=False).to_csv(
+        out_dir / "samples" / "T5_sample.csv", index=False)
+    d = out_dir / "for_C1_T5"
+    d.mkdir(parents=True, exist_ok=True)
+    path = write_tool(d, "T5", "C1", items, False)
+    mins = sum(minutes("T5", i) for i in items)
+    (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(
+        coder="C1", tasks=f"  T5_C1.html  {TITLES['T5']}: {len(items)} spans, about {round(mins):d} minutes"), encoding="utf-8")
+    with zipfile.ZipFile(out_dir / "coding_C1_T5.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(d.iterdir()):
+            z.write(f, f"for_C1_T5/{f.name}")
+    run.wrote(path)
+    run.wrote(out_dir / "coding_C1_T5.zip")
+    summary = (table.groupby(["status", "september_missed"]).size().rename("spans").reset_index())
+    modes = table["mode"].value_counts().to_dict()
+    return {"spans": len(table), "items": len(items), "minutes": mins, "modes": modes,
+            "by_status": summary.to_dict("records")}
+
+
 def minutes(task: str, item: dict) -> float:
     m = len(item.get("report", "")) / READ_CHARS_PER_MIN
     if task == "T1":
         return m + 0.5 + 0.3 * len(item["claims"])
     if task == "T6":
         return 0.25 + len(item["text"]) / READ_CHARS_PER_MIN
+    if task == "T5":
+        return m + 0.5 + (0.3 * len(item["units"]) if item.get("mode") == "recode" else 0.2)
     if task == "T2":
         n_act = sum(len(e["actions"]) for e in item["episodes"])
         return m + 0.75 * len(item["claims"]) + 0.025 * n_act + 0.1 * len(item["episodes"])
@@ -212,7 +281,21 @@ def main() -> int:
     out_dir = pathlib.Path(args.out)
     needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
               DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"]
-    run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo})
+    run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo, "mode": "T5 only" if args.t5_only else "all"})
+    if args.t5_only:
+        if not (DATA_DIR / "september" / "plan_coding_completed.csv").exists():
+            run.fail("september/plan_coding_completed.csv not found in the data folder", "copy the September outputs there")
+        with run.step("T5 from the September plan codes", total=1) as st:
+            res = build_t5(run, cfg, out_dir)
+            st.detail(f"{res['items']} items of {res['spans']} spans")
+        save_json(res, OUT.json("t5_summary.json"), run, manifest=run_manifest(run, cfg))
+        save_csv(pd.DataFrame(res["by_status"]), OUT.csv("plan_carryover_summary.csv"), run)
+        run.summary({"T5 items": res["items"], **{f"mode {k}": v for k, v in res["modes"].items()}})
+        run.done()
+        return 0
+    if (out_dir / "samples" / "T1_sample.csv").exists() and not (args.redraw or args.demo):
+        run.fail("samples already exist in this folder, and coders may already be using them",
+                 "pass --redraw to replace them, or --t5-only to build T5 alone")
     for p in needed:
         if not p.exists():
             run.fail(f"{rel(p)} not found", "run data_processing/01 to 03 first")

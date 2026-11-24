@@ -29,6 +29,8 @@ TOL = {"n_divergence": 0, "n_repair": 0, "n_omission": 0}
 BASE_RUN = DATA_DIR / "baseline_run"
 ADJUDICATED = DATA_PROCESSED / "adjudication_sample_1000.csv"
 PAPER_BINS = [793, 108, 373, 459, 338, 256]
+SEPT_INDEX = DATA_DIR / "september" / "rq3_repair_index.csv"
+SESSION_VARS = ["n_plan", "n_report", "n_log", "cont_report_plan", "cont_report_log", "repair_index"]
 
 
 def parse_args():
@@ -156,6 +158,25 @@ def reproduction(step0: dict, seed: int) -> list[dict]:
     return out
 
 
+def september_sessions() -> tuple[dict, list[dict]]:
+    """The submitted code's repair index on the new extraction against September's, session by session."""
+    base_p = BASE_RUN / "analysis/rq3_narrative_repair/outputs/csv/rq3_repair_index.csv"
+    if not (SEPT_INDEX.exists() and base_p.exists()):
+        return {}, []
+    a, b = pd.read_csv(base_p), pd.read_csv(SEPT_INDEX)
+    m = a.merge(b, on="session_id", suffixes=("_rerun", "_september"))
+    counts = {"rerun_sessions": len(a), "september_sessions": len(b), "matched": len(m),
+              "rerun_only": int((~a.session_id.isin(b.session_id)).sum()),
+              "september_only": int((~b.session_id.isin(a.session_id)).sum())}
+    rows = []
+    for v in SESSION_VARS:
+        x, y = m[f"{v}_rerun"].astype(float), m[f"{v}_september"].astype(float)
+        rows.append({"variable": v, "n": len(m), "share_identical": float((np.abs(x - y) < 5e-5).mean()),
+                     "pearson_r": float(np.corrcoef(x, y)[0, 1]), "mean_absolute_difference": float(np.abs(x - y).mean()),
+                     "mean_rerun": float(x.mean()), "mean_september": float(y.mean())})
+    return counts, rows
+
+
 def main() -> int:
     parse_args()
     cfg = load_config()
@@ -186,7 +207,8 @@ def main() -> int:
 
     with run.step("reproduction against the paper") as st:
         repro = reproduction(rows[0], cfg.run.seed) if (DATA_PROCESSED / "sessions.csv").exists() else []
-        st.detail(f"{len(repro)} statistics")
+        sept_counts, sept_rows = september_sessions()
+        st.detail(f"{len(repro)} statistics, {sept_counts.get('matched', 0):,} sessions matched to September")
 
     with run.step("writing outputs") as st:
         table = pd.DataFrame(rows)
@@ -194,7 +216,10 @@ def main() -> int:
         save_csv(table, OUT.csv("waterfall.csv"), run)
         save_csv(pd.DataFrame(check), OUT.csv("waterfall_baseline_check.csv"), run)
         save_csv(pd.DataFrame(repro), OUT.csv("reproduction_check.csv"), run)
-        save_json({"steps": rows, "baseline_check": check, "reproduction": repro}, OUT.json("waterfall.json"), run,
+        if sept_rows:
+            save_csv(pd.DataFrame(sept_rows), OUT.csv("september_session_check.csv"), run)
+        save_json({"steps": rows, "baseline_check": check, "reproduction": repro,
+                   "september_sessions": {"counts": sept_counts, "variables": sept_rows}}, OUT.json("waterfall.json"), run,
                   manifest=run_manifest(run, cfg, inputs=[needed]))
         L = ["=" * 78, "  WATERFALL", "=" * 78, ""]
         for r in rows:
@@ -210,6 +235,10 @@ def main() -> int:
         L += ["", "  baseline against the paper"]
         L += [f"    {c['statistic']:<24} paper {c['paper']:<9} recomputed {c['recomputed']}  "
               f"{'ok' if c['matches'] else 'MISMATCH'}" for c in check]
+        if sept_rows:
+            L += ["", "  September session by session: " + ", ".join(f"{k} {v:,}" for k, v in sept_counts.items())]
+            L += [f"    {r['variable']:<18} identical {r['share_identical']:.3f}  r {r['pearson_r']:.3f}  "
+                  f"MAD {r['mean_absolute_difference']:.3f}" for r in sept_rows]
         L += ["", "  reproduction: paper | submitted code on the new extraction | step 0"]
         L += [f"    {r['statistic'][:58]:<58} {r['paper']!s:>8} {r['original_code']!s:>22.22} {r['waterfall_step0']!s:>22.22}"
               for r in repro]

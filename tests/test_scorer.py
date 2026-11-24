@@ -133,3 +133,28 @@ def test_t2_includes_j1_when_given():
     res = scorer.t2_scores(df, SAMPLE, CLAIMS, ACTIONS, j1=j1)
     f1 = {r["matcher"]: r["micro_f1"] for r in res["coverage"]}
     assert f1["j1"] == 1.0 and res["primary_omission_matcher"]["primary"] == "j1"
+
+
+def test_t5_combines_september_codes_with_recounts_and_recodes():
+    carry = pd.DataFrame({"session_id": ["a", "b", "c", "d"], "turn_number": [1, 2, 3, 4],
+                          "mode": ["carried", "recount", "recode", "carried"],
+                          "september_bad_units": ["1", None, None, "1,2"], "n_units_september": [4, 2, 3, 2],
+                          "n_units_now": [4, 2, 2, 2]})
+    sample = pd.DataFrame({"item_id": ["T5-001", "T5-002"], "session_id": ["b", "c"], "turn_number": [2, 3]})
+    df = export([("T5", "C1", "T5-001", "", "n_missed", "2"), ("T5", "C1", "T5-002", "u0", "stated", "y"),
+                 ("T5", "C1", "T5-002", "u1", "stated", "n"), ("T5", "C1", "T5-002", "", "n_missed", "1")])
+    r = scorer.t5_scores(df, carry, sample, n_boot=200)
+    assert r["precision"]["estimate"] == pytest.approx((3 + 2 + 1 + 0) / (4 + 2 + 2 + 2))
+    assert r["unit_recall"]["estimate"] == pytest.approx(6 / (6 + 3))
+    assert r["precision_carried_spans_only"]["estimate"] == pytest.approx(3 / 6)
+    lo, hi = r["precision"]["ci"]
+    assert lo <= r["precision"]["estimate"] <= hi
+
+
+def test_t5_without_codes_scores_only_coded_spans():
+    carry = pd.DataFrame({"session_id": ["a", "c"], "turn_number": [1, 3], "mode": ["carried", "recode"],
+                          "september_bad_units": ["2", None], "n_units_september": [2, 3], "n_units_now": [2, 2]})
+    sample = pd.DataFrame({"item_id": ["T5-001"], "session_id": ["c"], "turn_number": [3]})
+    r = scorer.t5_scores(export([]), carry, sample, n_boot=50)
+    assert r["spans_with_unit_codes"] == 1 and r["precision"]["estimate"] == pytest.approx(0.5)
+    assert "unit_recall" in r and r["unit_recall"]["estimate"] == pytest.approx(0.5 / 0.5)

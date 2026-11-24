@@ -248,6 +248,70 @@ def t4_scores(df, sample, actions, coder="C1", j2=None) -> dict:
     return {"questions": out}
 
 
+def _bad_count(value) -> int | None:
+    if value is None or (isinstance(value, float) and value != value) or str(value).strip() in ("", "nan"):
+        return 0
+    try:
+        return len([int(x) for x in str(value).split(",")])
+    except ValueError:
+        return None
+
+
+def _span_ratio_ci(good: np.ndarray, den: np.ndarray, n_boot: int, seed: int) -> list[float]:
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(good), (n_boot, len(good)))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        v = good[idx].sum(1) / den[idx].sum(1)
+    return [float(x) for x in np.nanpercentile(v, [2.5, 97.5])]
+
+
+def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1",
+              n_boot: int = 5000, seed: int = 20260910) -> dict:
+    """Plan-unit precision and unit-level recall over the September spans, with span-bootstrap CIs.
+
+    Spans whose units did not change keep September's codes; T5 supplies the recounts and the re-codes.
+    """
+    w = wide(df, "T5", coder) if len(df) else pd.DataFrame()
+    codes = {} if not len(w) else {it: g for it, g in w.groupby("item_id")}
+    item_of = dict(zip(zip(sample.session_id, sample.turn_number), sample.item_id))
+    rows = []
+    for r in carryover.itertuples():
+        g = codes.get(item_of.get((r.session_id, r.turn_number)))
+        missed = (pd.to_numeric(g.loc[g.sub_id == "", "n_missed"], errors="coerce").dropna()
+                  if g is not None and "n_missed" in g else pd.Series(dtype=float))
+        missed = float(missed.iloc[0]) if len(missed) else np.nan
+        if r.mode == "carried":
+            n, bad, miss = r.n_units_september, _bad_count(r.september_bad_units), 0.0
+        elif r.mode == "recount":
+            n, bad, miss = r.n_units_september, _bad_count(r.september_bad_units), missed
+        else:
+            stated = (g[g.sub_id.str.startswith("u")].stated if g is not None and "stated" in g else pd.Series(dtype=str))
+            n = r.n_units_now
+            bad = int((stated == "n").sum()) if len(stated) == n and n else (0 if n == 0 else None)
+            miss = missed
+        rows.append({"mode": r.mode, "n_units": n, "bad": np.nan if bad is None else bad, "missed": miss})
+    d = pd.DataFrame(rows)
+    p_ok, r_ok = d.bad.notna(), d.bad.notna() & d.missed.notna()
+    good = (d.n_units - d.bad).to_numpy(float)
+    out = {"n_spans": len(d), "spans_with_unit_codes": int(p_ok.sum()), "spans_with_unit_and_missed_codes": int(r_ok.sum()),
+           "modes": d["mode"].value_counts().to_dict()}
+    if p_ok.any():
+        gp, dp = good[p_ok.to_numpy()], d.n_units[p_ok].to_numpy(float)
+        out["precision"] = {"estimate": float(gp.sum() / dp.sum()), "ci": _span_ratio_ci(gp, dp, n_boot, seed),
+                            "units": int(dp.sum())}
+    if r_ok.any():
+        gr = good[r_ok.to_numpy()]
+        dr = gr + d.missed[r_ok].to_numpy(float)
+        out["unit_recall"] = {"estimate": float(gr.sum() / dr.sum()), "ci": _span_ratio_ci(gr, dr, n_boot, seed + 1),
+                              "missed_units": float(d.missed[r_ok].sum())}
+    carried = d["mode"] == "carried"
+    if carried.any():
+        gc, dc = good[carried.to_numpy()], d.n_units[carried].to_numpy(float)
+        out["precision_carried_spans_only"] = {"estimate": float(gc.sum() / dc.sum()),
+                                               "ci": _span_ratio_ci(gc, dc, n_boot, seed + 2), "spans": int(carried.sum())}
+    return out
+
+
 def intercoder(df: pd.DataFrame) -> list[dict]:
     """Agreement on every overlapping field, kappa for codes and ICC for counts."""
     out = []
@@ -302,14 +366,18 @@ def main() -> int:
         j2 = pd.read_parquet(j2p) if j2p.exists() else None
         plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet") if (DATA_INTERIM / "plan_units_v2.parquet").exists() \
             else pd.DataFrame()
-        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T6")
+        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T5", "T6")
                    if (sm / f"{t}_sample.csv").exists()}
+        carry_p = sm / "plan_carryover.csv"
+        carryover = pd.read_csv(carry_p) if carry_p.exists() else None
         st.detail(f"{len(df):,} coded fields")
 
     with run.step("scoring") as st:
         res = {"T1": t1_scores(df, samples["T1"], claims), "T2": t2_scores(df, samples["T2"], claims, actions, j1=j1),
                "T3": t3_scores(df, samples["T3"], coverage), "T4": t4_scores(df, samples["T4"], actions, j2=j2),
                "T6": t6_scores(df, samples["T6"], plans) if "T6" in samples and len(plans) else {"n": 0},
+               "T5": (t5_scores(df, carryover, samples["T5"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
+                      if carryover is not None and "T5" in samples else {"n": 0}),
                "intercoder": intercoder(df)}
         st.detail(f"{len(res['intercoder'])} overlap statistics")
 

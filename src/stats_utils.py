@@ -17,6 +17,7 @@ __all__ = [
     "describe", "cliffs_delta", "cohens_d", "bootstrap_ci", "icc",
     "logit_clustered", "ols_clustered", "ModelFit", "coef_table",
     "holm", "spearman", "kappa_ci", "kappa_from_labels", "equivalence", "SESOI", "SESOI_LN_OR",
+    "weighted_binary_agreement", "stratified_weighted_agreement", "wilson_ci",
 ]
 
 
@@ -263,6 +264,76 @@ def kappa_from_labels(a: Sequence, b: Sequence, labels: Sequence | None = None,
     out = kappa_ci(m, n_boot=n_boot, seed=seed)
     out["labels"], out["confusion"] = labs, m.tolist()
     return out
+
+
+def weighted_binary_agreement(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> dict[str, float]:
+    """Shares, raw agreement and Cohen's kappa for two binary raters under case weights."""
+    a, b, w = np.asarray(a, bool), np.asarray(b, bool), np.asarray(w, float)
+    w = w / w.sum()
+    pa, pb, po = float(w @ a), float(w @ b), float(w @ (a == b))
+    pe = pa * pb + (1 - pa) * (1 - pb)
+    return {"share_a": pa, "share_b": pb, "agreement": po,
+            "kappa": (po - pe) / (1 - pe) if pe < 1 else float("nan")}
+
+
+def stratified_weighted_agreement(a, b, strata, population_shares: dict, n_boot: int = 5000,
+                                  seed: int = 20260910, level: float = 0.95,
+                                  sample_shares: dict | None = None) -> dict[str, Any]:
+    """Agreement and kappa reweighted from a stratified sample to the population's stratum shares.
+
+    Each case's weight is its stratum's population share over its sample share. Pass the whole
+    sample's shares as sample_shares when scoring a subset, so each case keeps its sampling
+    weight. The interval resamples cases with replacement within each stratum.
+    """
+    a, b = np.asarray(a, bool), np.asarray(b, bool)
+    s = np.asarray(list(strata), dtype=object)
+    levels = [k for k in population_shares if (s == k).any()]
+    idx = {k: np.flatnonzero(s == k) for k in levels}
+    total = sum(population_shares[k] for k in levels)
+
+    def weights(take):
+        w = np.zeros(len(take), float)
+        n = len(take)
+        for k in levels:
+            m = s[take] == k
+            if m.any():
+                share = sample_shares[k] if sample_shares is not None else m.sum() / n
+                w[m] = (population_shares[k] / total) / share
+        return w
+
+    full = np.arange(len(a))
+    est = weighted_binary_agreement(a, b, weights(full))
+    unw = weighted_binary_agreement(a, b, np.ones(len(a)))
+    rng = np.random.default_rng(seed)
+    draws = {k: [] for k in est}
+    draws_u = {k: [] for k in unw}
+    for _ in range(n_boot):
+        take = np.concatenate([rng.choice(idx[k], len(idx[k]), replace=True) for k in levels])
+        r = weighted_binary_agreement(a[take], b[take], weights(take))
+        u = weighted_binary_agreement(a[take], b[take], np.ones(len(take)))
+        for k in est:
+            draws[k].append(r[k])
+            draws_u[k].append(u[k])
+    q = [(1 - level) / 2 * 100, 100 - (1 - level) / 2 * 100]
+    ci = lambda v: [float(x) for x in np.nanpercentile(v, q)]
+    return {"n": int(len(a)), "strata": {k: int(len(idx[k])) for k in levels},
+            "population_shares": {k: population_shares[k] / total for k in levels},
+            "weighted": {k: {"estimate": est[k], "ci": ci(draws[k])} for k in est},
+            "unweighted": {k: {"estimate": unw[k], "ci": ci(draws_u[k])} for k in unw},
+            "n_boot": n_boot, "seed": seed}
+
+
+def wilson_ci(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion."""
+    from scipy.stats import norm
+    if n == 0:
+        return float("nan"), float("nan")
+    z = norm.ppf(0.5 + level / 2)
+    p = k / n
+    den = 1 + z ** 2 / n
+    mid = (p + z ** 2 / (2 * n)) / den
+    half = z * np.sqrt(p * (1 - p) / n + z ** 2 / (4 * n ** 2)) / den
+    return float(mid - half), float(mid + half)
 
 
 SESOI = {"r": 0.10, "beta": 0.10, "d": 0.20}
