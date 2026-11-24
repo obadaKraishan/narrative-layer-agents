@@ -321,6 +321,7 @@ def main() -> int:
                        "median_excess": float(scored.omission_excess.median()),
                        "zero_claim_reports": int(scored.zero_claim_report.astype(bool).sum())}
         cov = pd.read_parquet(DATA_PROCESSED / "coverage_v2.parquet")
+        cov = cov[cov.session_id.isin(set(scored.session_id))]
         j1c = DATA_PROCESSED / "j1_coverage.parquet"
         if j1c.exists():
             cov = cov.merge(pd.read_parquet(j1c)[["session_id", "action_index", "covered_j1"]],
