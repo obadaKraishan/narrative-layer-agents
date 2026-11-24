@@ -418,11 +418,53 @@ def _script_kind(name: str) -> str | None:
     return None
 
 
-def _classify_pkg(cmd: str, args: list[str]) -> str:
-    pos = [a for a in args if not a.startswith("-")]
+# The Round 3 test-run audit added exec.test patterns: option values of package runners, task runners, run
+# wrappers, nested runners, tester binaries run through a package runner, and `make check`. With audit=False the
+# parser is the Round 2 one.
+_PKG_VALUE_FLAGS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"}
+_TASK_RUNNERS = {"mise", "just", "task", "turbo", "nx", "moon"}
+_TASK_WORDS = {"run", "run-many", "affected", "task", "tasks"}
+_RUN_WRAPPERS = {"doppler": "run", "infisical": "run", "op": "run", "dotenv": None, "mise": ("exec", "x")}
+
+
+def _pkg_positional(args: list[str]) -> list[str]:
+    """Positional arguments of a package-runner call, skipping option values."""
+    pos, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a == "--":
+            break
+        if a in _PKG_VALUE_FLAGS:
+            skip = True
+            continue
+        if not a.startswith("-"):
+            pos.append(a)
+    return pos[2:] if pos[:1] == ["workspace"] and len(pos) > 2 else pos
+
+
+def _classify_tasks(args: list[str]) -> str:
+    """A task runner's call typed by its tasks; several tasks take the highest-priority type."""
+    tasks = []
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--target="):
+            tasks.append(a.split("=", 1)[1])
+        elif not a.startswith("-") and a not in _TASK_WORDS:
+            tasks.append(a)
+    kinds = [k for k in (_script_kind(t) for t in tasks) if k]
+    return min(kinds, key=lambda k: _RANK.get(k, 99)) if kinds else "exec.run"
+
+
+def _classify_pkg(cmd: str, args: list[str], audit: bool) -> str:
+    pos = _pkg_positional(args) if audit else [a for a in args if not a.startswith("-")]
     if not pos:
         return "exec.install" if cmd == "yarn" else "exec.run"
     sub = pos[0]
+    if audit and posixpath.basename(sub).lower() in _TESTERS:
+        return "exec.test"
     if sub in ("install", "i", "add", "ci"):
         return "exec.install"
     if sub in ("run", "run-script"):
@@ -430,7 +472,13 @@ def _classify_pkg(cmd: str, args: list[str]) -> str:
     return _script_kind(sub) or "exec.run"
 
 
-def _unwrap_runner(cmd: str, args: list[str]) -> tuple[str, list[str]]:
+def _unwrap_runner(cmd: str, args: list[str], audit: bool) -> tuple[str, list[str]]:
+    if audit and cmd in _RUN_WRAPPERS and "--" in args:
+        sub = _RUN_WRAPPERS[cmd]
+        if sub is None or (args[:1] and (args[0] == sub or args[0] in (sub if isinstance(sub, tuple) else ()))):
+            inner = args[args.index("--") + 1:]
+            if inner:
+                return posixpath.basename(inner[0]).lower(), inner[1:]
     if cmd in ("python", "python3", "py") and len(args) >= 2 and args[0] == "-m":
         return args[1].lower(), args[2:]
     if cmd in ("npx", "bunx") and args:
@@ -445,7 +493,7 @@ def _unwrap_runner(cmd: str, args: list[str]) -> tuple[str, list[str]]:
     return cmd, args
 
 
-def _classify_base(cmd: str, args: list[str]) -> str | None:
+def _classify_base(cmd: str, args: list[str], audit: bool) -> str | None:
     if cmd in _NEUTRAL:
         return None
     if cmd == "git":
@@ -478,7 +526,7 @@ def _classify_base(cmd: str, args: list[str]) -> str | None:
     if cmd in _PKG_RUNNERS:
         if cmd == "bun" and args[:1] == ["test"]:
             return "exec.test"
-        return _classify_pkg(cmd, args)
+        return _classify_pkg(cmd, args, audit)
     sub = next((a for a in args if not a.startswith("-")), "")
     if cmd in ("pip", "pip3", "conda", "apt", "apt-get", "brew", "gem", "composer") and sub in ("install", "require", "add"):
         return "exec.install"
@@ -499,7 +547,13 @@ def _classify_base(cmd: str, args: list[str]) -> str | None:
         pos = [a for a in args if not a.startswith("-") and "=" not in a]
         if not pos or pos[0] in ("build", "all", "compile"):
             return "exec.build"
+        if audit and pos[0] == "check":
+            return "exec.test"
         return _script_kind(pos[0]) or "exec.run"
+    if audit and cmd in _TASK_RUNNERS:
+        return _classify_tasks(args)
+    if audit and cmd == "deno" and sub == "task":
+        return _classify_tasks(args[1:])
     if cmd in ("mvn", "gradle", "gradlew", "dotnet", "swift", "bazel", "deno", "rails", "rake"):
         return {"test": "exec.test", "build": "exec.build", "compile": "exec.build", "package": "exec.build",
                 "assemble": "exec.build", "install": "exec.build", "lint": "exec.lint"}.get(sub, "exec.run")
@@ -512,24 +566,41 @@ def _classify_base(cmd: str, args: list[str]) -> str | None:
     return "exec.run"
 
 
-def _classify_segment(segment: str) -> str | None:
+def _classify_segment(segment: str, audit: bool) -> str | None:
     toks = _tokens(segment)
     if not toks:
         return "write.create" if _has_file_redirect(segment) else None
-    cmd, args = _unwrap_runner(posixpath.basename(toks[0]).lower(), toks[1:])
-    base = _classify_base(cmd, args)
+    cmd, args = posixpath.basename(toks[0]).lower(), toks[1:]
+    for _ in range(4 if audit else 1):
+        nxt = _unwrap_runner(cmd, args, audit)
+        if nxt == (cmd, args):
+            break
+        cmd, args = nxt
+    base = _classify_base(cmd, args, audit)
     if _has_file_redirect(segment) and base not in ("exec.test", "exec.build", "exec.lint", "exec.install"):
         return "write.create"
     return base
 
 
-@functools.lru_cache(maxsize=200_000)
-def classify_shell(command: str | None) -> str:
-    """Fine type of a shell command: highest-priority segment wins."""
-    kinds = [k for k in (_classify_segment(s) for s in split_segments(command)) if k]
+def _shell_kind(command: str | None, audit: bool) -> str:
+    kinds = [k for k in (_classify_segment(s, audit) for s in split_segments(command)) if k]
     if not kinds:
         return "exec.run" if str(command or "").strip() else "other"
     return min(kinds, key=lambda k: _RANK.get(k, len(_RANK)))
+
+
+@functools.lru_cache(maxsize=400_000)
+def classify_shell(command: str | None, round2: bool = False) -> str:
+    """Fine type of a shell command: highest-priority segment wins.
+
+    The audit's patterns only ever add exec.test. Where they would give another type, the Round 2 type stands.
+    round2=True types as before the audit, which is how the Round 2 model jobs saw the log.
+    """
+    old = _shell_kind(command, audit=False)
+    if round2:
+        return old
+    new = _shell_kind(command, audit=True)
+    return new if new == "exec.test" else old
 
 
 def _tool_fine(tool: str) -> str:
@@ -542,23 +613,26 @@ def _tool_fine(tool: str) -> str:
     return "other"
 
 
-def classify_tool(tool: str | None, command: str | None = None) -> str:
+def classify_tool(tool: str | None, command: str | None = None, round2: bool = False) -> str:
     """Fine type before the session-level new-path rule is applied."""
     t = (tool or "").strip().lower()
     if not t:
         return "other"
     kind = _tool_fine(t)
     if kind == "shell":
-        return classify_shell(command) if str(command or "").strip() else "exec.run"
+        return classify_shell(command, round2) if str(command or "").strip() else "exec.run"
     return kind
 
 
-def annotate_actions(actions: pd.DataFrame) -> pd.DataFrame:
-    """Add fine_type, coarse_shell and action_basename to an ordered action table."""
+def annotate_actions(actions: pd.DataFrame, round2: bool = False) -> pd.DataFrame:
+    """Add fine_type, coarse_shell and action_basename to an ordered action table.
+
+    round2=True types shell commands as before the Round 3 test-run audit (see classify_shell).
+    """
     df = actions.sort_values(["session_id", "action_index"]).copy()
     cmds = df.command if "command" in df else pd.Series([None] * len(df), index=df.index)
     paths = df.file_path if "file_path" in df else pd.Series([None] * len(df), index=df.index)
-    fine = [classify_tool(t, c) for t, c in zip(df.tool_name, cmds)]
+    fine = [classify_tool(t, c, round2) for t, c in zip(df.tool_name, cmds)]
     out, seen, last = [], set(), object()
     for sid, tool, kind, path in zip(df.session_id, df.tool_name, fine, paths):
         if sid != last:
@@ -714,8 +788,12 @@ def _target_rule(tok: str, from_path: bool) -> list[tuple[str, str]]:
 
 
 @functools.lru_cache(maxsize=300_000)
-def target_tokens(text: str | None, target: str | None) -> tuple[tuple[str, str], ...]:
-    """Strict-bound targets a claim names, each with the rule that admits it."""
+def target_tokens(text: str | None, target: str | None, path_segments: bool = False) -> tuple[tuple[str, str], ...]:
+    """Strict-bound targets a claim names, each with the rule that admits it.
+
+    The primary bound admits file basenames with an extension and non-stoplist command tokens. With
+    path_segments, directory names of four or more characters count too (the Round 2 bound).
+    """
     raw = str(text or "")
     cands = [(m, "/" in m) for m in PATH_RE.findall(raw)]
     for span in re.findall(r"`([^`]+)`", raw):
@@ -725,7 +803,8 @@ def target_tokens(text: str | None, target: str | None) -> tuple[tuple[str, str]
     seen: dict[str, str] = {}
     for tok, is_path in cands:
         for t, rule in _target_rule(tok, is_path):
-            seen.setdefault(t, rule)
+            if path_segments or rule != "path_segment":
+                seen.setdefault(t, rule)
     return tuple(sorted(seen.items()))
 
 

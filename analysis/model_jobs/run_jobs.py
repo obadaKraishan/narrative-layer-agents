@@ -69,9 +69,13 @@ def _script(rel_path: str, name: str):
 
 
 def compact_log(actions: pd.DataFrame) -> list[str]:
-    """Never drops an action. Each line is capped at 100 characters."""
-    return [f"{int(r.action_index)} | {r.fine_type} | {r.tool_name} | {str(r.target)}"[:100]
-            for r in actions.itertuples()]
+    """Never drops an action. Each line is capped at 100 characters.
+
+    Lines carry the Round 2 labels (fine_type_round2), which the cached outputs were produced with.
+    """
+    col = "fine_type_round2" if "fine_type_round2" in actions else "fine_type"
+    return [f"{int(i)} | {t} | {tool} | {str(target)}"[:100]
+            for i, t, tool, target in zip(actions.action_index, actions[col], actions.tool_name, actions.target)]
 
 
 def claim_lines(claims: pd.DataFrame) -> list[str]:

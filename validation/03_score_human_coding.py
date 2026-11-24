@@ -120,6 +120,8 @@ def t6_scores(df: pd.DataFrame, sample: pd.DataFrame, plans: pd.DataFrame, coder
 def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
     """Claim-level action sets from each matcher, keyed by (session, claim)."""
     out: dict[str, dict] = {"original_one_to_one": {}, "corrected_one_to_one": {}, "strict": {}, "lenient": {}}
+    if "strict_ps_indices" in claims:
+        out["strict_with_path_segments"] = {}
     if j1 is not None and len(j1):
         out["j1"] = {(s, f"c{int(i)}"): set(json.loads(x)) if isinstance(x, str) else set()
                      for s, i, x in zip(j1.session_id, j1.claim_index, j1.indices_supported)}
@@ -131,11 +133,17 @@ def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
         out["corrected_one_to_one"][k] = set() if fix != fix or fix is None else {int(fix)}
         out["strict"][k] = set(json.loads(c.strict_indices)) if isinstance(c.strict_indices, str) else set()
         out["lenient"][k] = set(json.loads(c.lenient_indices)) if isinstance(c.lenient_indices, str) else set()
+        if "strict_with_path_segments" in out:
+            v = getattr(c, "strict_ps_indices", None)
+            out["strict_with_path_segments"][k] = set(json.loads(v)) if isinstance(v, str) else set()
     return out
 
 
 def primary_matcher(coverage: list[dict]) -> dict:
-    """The pre-specified choice: J1 if its micro F1 reaches the threshold, otherwise the better rule bound."""
+    """The pre-specified choice: J1 if its micro F1 reaches the threshold, otherwise the better rule bound.
+
+    The rule bounds are the Round 3 ones; the Round 2 strict bound is scored but never chosen.
+    """
     f1 = {r["matcher"]: r["micro_f1"] for r in coverage}
     if f1.get("j1") is not None and f1["j1"] >= J1_PRIMARY_F1:
         choice, other = "j1", None
@@ -212,7 +220,7 @@ def t3_scores(df, sample, coverage, coder="C1") -> dict:
         row = {"category": cat, "n": len(g), "reporting_rate": float((g.q1 == "y").mean()),
                "importance_rate": float((g.q2 == "y").mean())}
         for name, col in (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient"),
-                          ("j1", "covered_j1")):
+                          ("j1", "covered_j1"), ("strict_with_path_segments", "covered_strict_ps")):
             if col not in cov:
                 continue
             flags = [bool(cov[col].get((s, i), False)) for s, i in zip(g.session_id, g.action_index)]

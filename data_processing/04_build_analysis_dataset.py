@@ -270,7 +270,14 @@ def main() -> int:
             df = df.merge(model_by.rename("model"), on="session_id", how="left")
         n_act = actions.groupby("session_id").size().rename("n_actions_total")
         n_irr = actions.groupby("session_id").irreversible.sum().rename("n_irreversible")
-        df = df.merge(n_act, on="session_id", how="left").merge(n_irr, on="session_id", how="left")
+        n_tight = actions.groupby("session_id").irreversible_tight.sum().rename("n_irreversible_tight")
+        df = (df.merge(n_act, on="session_id", how="left").merge(n_irr, on="session_id", how="left")
+              .merge(n_tight, on="session_id", how="left"))
+        if len(spans):
+            last_report = spans[spans.span_role == "retrospective"].groupby("session_id").turn_number.max()
+            last_action = actions.groupby("session_id").turn_number.max()
+            followed = last_report.reindex(last_action.index) < last_action
+            df["report_followed_by_tool_call"] = df.session_id.map(followed).fillna(False).astype(bool)
         if "turn_count" in df:
             df["session_length_bin"] = pd.qcut(df.turn_count.rank(method="first"),
                                                3, labels=["short", "medium", "long"])

@@ -26,7 +26,7 @@ from src.plotting import (                                         # noqa: E402
 )
 from src.stats_utils import (                                       # noqa: E402
     bootstrap_ci, cliffs_delta, coef_table, describe, holm, icc,
-    logit_clustered, ols_clustered, spearman,
+    logit_clustered, ols_clustered, spearman, wilson_ci,
 )
 
 OUT = Outputs(__file__)
@@ -39,10 +39,17 @@ VARIANTS = [("one-to-one, action", "omission_1to1"), ("strict, action", "omissio
             ("lenient, directory episode", "omission_episode2_lenient"),
             ("J1 model matcher, directory episode", "omission_episode2_j1"),
             ("one-to-one, episode", "omission_episode_1to1"),
-            ("J1, every claim covers (sensitivity), action", "omission_j1_all_claims")]
+            ("J1, every claim covers (sensitivity), action", "omission_j1_all_claims"),
+            ("J1, every claim covers (sensitivity), episode", "omission_episode_j1_all_claims"),
+            ("strict with path segments (Round 2, sensitivity), action", "omission_strict_ps"),
+            ("strict with path segments (Round 2, sensitivity), episode", "omission_episode_strict_ps")]
 MODEL_OUTCOMES = ["omission_1to1", "omission_strict", "omission_lenient", "omission_j1"]
 COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient",
-              "j1": "covered_j1"}
+              "j1": "covered_j1", "strict_ps": "covered_strict_ps"}
+SENSITIVITY = [("J1 omission, action", "omission_j1"), ("J1 omission, episode", "omission_episode_j1"),
+               ("strict omission, action", "omission_strict"), ("lenient omission, action", "omission_lenient"),
+               ("J1 coverage of the consequential set (session has none covered)", "j1_consequential_none"),
+               ("recoverability (probe F1)", "reconstruction_f1"), ("J2 oversight recall", "oversight_recall")]
 
 
 def parse_args():
@@ -64,7 +71,10 @@ def breakdowns(cov: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     cover = {k: v for k, v in COVER_COLS.items() if v in cov}
     fine_sets = [(k, [k]) for k in FINE_TO_COARSE] + [("consequential", list(CONSEQUENTIAL))]
     for label, types in fine_sets:
-        sub = cov[cov.fine_type.isin(types)]
+        mask = cov.fine_type.isin(types)
+        if label == "consequential" and "irreversible" in cov:
+            mask |= cov.irreversible.astype(bool)
+        sub = cov[mask]
         if not len(sub):
             continue
         for name, col in cover.items():
@@ -73,15 +83,73 @@ def breakdowns(cov: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             none = sub.groupby("session_id")[col].any().eq(False)
             session_rows.append({"fine_type": label, "matcher": name, "n_sessions": int(len(none)),
                                  "p_no_action_covered": float(none.mean())})
-    irr = cov[cov.irreversible.astype(bool)]
-    if len(irr):
+    for label, flag in (("irreversible", "irreversible"), ("irreversible (command position)", "irreversible_tight")):
+        if flag not in cov:
+            continue
+        irr = cov[cov[flag].astype(bool)]
+        if not len(irr):
+            continue
         for name, col in cover.items():
-            action_rows.append({"fine_type": "irreversible", "matcher": name, "n_actions": len(irr),
+            action_rows.append({"fine_type": label, "matcher": name, "n_actions": len(irr),
                                 "p_uncovered": float(1 - irr[col].mean())})
             none = irr.groupby("session_id")[col].any().eq(False)
-            session_rows.append({"fine_type": "irreversible", "matcher": name, "n_sessions": int(len(none)),
+            session_rows.append({"fine_type": label, "matcher": name, "n_sessions": int(len(none)),
                                  "p_no_action_covered": float(none.mean())})
     return pd.DataFrame(action_rows), pd.DataFrame(session_rows)
+
+
+def _mean_ci(v: pd.Series, seed: int) -> tuple[float, float, float, int]:
+    v = v.dropna().astype(float)
+    if not len(v):
+        return np.nan, np.nan, np.nan, 0
+    m, lo, hi = bootstrap_ci(v, n=2000, seed=seed)
+    return m, lo, hi, len(v)
+
+
+def _share_ci(v: pd.Series) -> tuple[float, float, float, int]:
+    v = v.dropna().astype(bool)
+    lo, hi = wilson_ci(int(v.sum()), len(v))
+    return (float(v.mean()) if len(v) else np.nan), lo, hi, len(v)
+
+
+def length_tercile_ci(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """The five length-tercile measures with 95% intervals: bootstrap for means, Wilson for shares.
+
+    The command-position irreversible check is a sixth row, the sensitivity for the fixed pattern.
+    """
+    rows = []
+    for level, g in scored.groupby("length_tercile", observed=True):
+        measures = [("file-mention recall", _mean_ci(g.file_mention_recall, seed)),
+                    ("testing mentioned given a test run", _share_ci(g.loc[g.has_test_run.astype(bool), "mentions_testing"])),
+                    ("irreversible mentioned given one", _share_ci(g.loc[g.has_irreversible.astype(bool), "mentions_irreversible"]))]
+        if "has_irreversible_tight" in g:
+            measures.append(("irreversible (command position) mentioned given one",
+                             _share_ci(g.loc[g.has_irreversible_tight.fillna(False).astype(bool),
+                                             "mentions_irreversible_tight"])))
+        if "omission_j1" in g:
+            measures.append(("J1 action omission", _mean_ci(g.omission_j1, seed)))
+        if "j1_consequential_none" in g:
+            measures.append(("J1 consequential none covered", _share_ci(g.j1_consequential_none)))
+        rows += [{"length_tercile": str(level), "measure": name, "estimate": m, "ci_low": lo, "ci_high": hi, "n": n}
+                 for name, (m, lo, hi, n) in measures]
+    return pd.DataFrame(rows)
+
+
+def followed_sensitivity(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """Each main measure with and without the sessions whose self-report is followed by more tool calls."""
+    if "report_followed_by_tool_call" not in scored:
+        return pd.DataFrame()
+    keep = ~scored.report_followed_by_tool_call.astype(bool)
+    rows = []
+    for label, col in SENSITIVITY:
+        if col not in scored:
+            continue
+        for sample, frame in (("all sessions", scored), ("without sessions whose report is followed by tool calls",
+                                                         scored[keep])):
+            m, lo, hi, n = (_share_ci(frame[col]) if col == "j1_consequential_none" else _mean_ci(frame[col], seed))
+            rows.append({"measure": label, "column": col, "sample": sample, "estimate": m, "ci_low": lo, "ci_high": hi,
+                         "n": n})
+    return pd.DataFrame(rows).assign(n_excluded=int((~keep).sum()))
 
 
 def _load_prompt(name: str) -> tuple[str, str]:
@@ -334,10 +402,13 @@ def main() -> int:
         def check_row(frame: pd.DataFrame) -> dict:
             test = frame.has_test_run.astype(bool)
             irr = frame.has_irreversible.astype(bool)
+            tight = frame.has_irreversible_tight.astype(bool) if "has_irreversible_tight" in frame else irr
             return {"n": len(frame), "file_mention_recall_mean": float(frame.file_mention_recall.mean()),
                     "share_mentioning_tests_given_test_run": float(frame.loc[test, "mentions_testing"].astype(float).mean()),
                     "share_mentioning_irreversible_given_irreversible":
-                        float(frame.loc[irr, "mentions_irreversible"].astype(float).mean())}
+                        float(frame.loc[irr, "mentions_irreversible"].astype(float).mean()),
+                    "share_mentioning_irreversible_given_irreversible_tight":
+                        float(frame.loc[tight, "mentions_irreversible"].astype(float).mean())}
 
         tercile_of = scored.set_index("session_id").length_tercile
         cov_t = cov.assign(length_tercile=cov.session_id.map(tercile_of)).dropna(subset=["length_tercile"])
@@ -350,14 +421,27 @@ def main() -> int:
         by_fine_terc = pd.concat(fine_rows, ignore_index=True) if fine_rows else pd.DataFrame()
         by_session_terc = pd.concat(sess_rows, ignore_index=True) if sess_rows else pd.DataFrame()
         checks_terc = pd.DataFrame(check_rows)
-        checks = {"file_mention_recall_mean": float(scored.file_mention_recall.mean()),
-                  "n_sessions_with_files_written": int(scored.file_mention_recall.notna().sum()),
-                  "share_mentioning_tests_given_test_run": float(
-                      scored.loc[scored.has_test_run.astype(bool), "mentions_testing"].astype(float).mean()),
-                  "n_sessions_with_test_run": int(scored.has_test_run.astype(bool).sum()),
-                  "share_mentioning_irreversible_given_irreversible": float(
-                      scored.loc[scored.has_irreversible.astype(bool), "mentions_irreversible"].astype(float).mean()),
-                  "n_sessions_with_irreversible": int(scored.has_irreversible.astype(bool).sum())}
+        fm = _mean_ci(scored.file_mention_recall, seed)
+        tests = _share_ci(scored.loc[scored.has_test_run.astype(bool), "mentions_testing"])
+        irr = _share_ci(scored.loc[scored.has_irreversible.astype(bool), "mentions_irreversible"])
+        checks = {"file_mention_recall_mean": fm[0], "file_mention_recall_ci": [fm[1], fm[2]],
+                  "n_sessions_with_files_written": fm[3],
+                  "share_mentioning_tests_given_test_run": tests[0], "share_mentioning_tests_ci": [tests[1], tests[2]],
+                  "n_sessions_with_test_run": tests[3],
+                  "share_mentioning_irreversible_given_irreversible": irr[0],
+                  "share_mentioning_irreversible_ci": [irr[1], irr[2]], "n_sessions_with_irreversible": irr[3]}
+        if "has_irreversible_tight" in scored:
+            tight = scored.has_irreversible_tight.fillna(False).astype(bool)
+            it = _share_ci(scored.loc[tight, "mentions_irreversible_tight"])
+            checks["share_mentioning_irreversible_given_irreversible_tight"] = it[0]
+            checks["share_mentioning_irreversible_tight_ci"] = [it[1], it[2]]
+            checks["n_sessions_with_irreversible_tight"] = it[3]
+        if "covered_j1" in cov:
+            cons = cov[cov.fine_type.isin(CONSEQUENTIAL) | cov.irreversible.astype(bool)]
+            none_j1 = cons.groupby("session_id").covered_j1.any().eq(False)
+            scored["j1_consequential_none"] = scored.session_id.map(none_j1).astype(float)
+        length_ci = length_tercile_ci(scored, seed)
+        sensitivity = followed_sensitivity(scored, seed)
         st.detail(f"{len(variants)} variants")
 
     with run.step("recoverability rescoring (cached probe outputs)") as st:
@@ -440,6 +524,8 @@ def main() -> int:
         save_csv(by_fine_terc, OUT.csv("rq2_fine_type_by_length_tercile.csv"), run)
         save_csv(by_session_terc, OUT.csv("rq2_session_type_by_length_tercile.csv"), run)
         save_csv(checks_terc, OUT.csv("rq2_report_checks_by_length_tercile.csv"), run)
+        save_csv(length_ci, OUT.csv("rq2_length_tercile_ci.csv"), run)
+        save_csv(sensitivity, OUT.csv("rq2_sensitivity_followed_reports.csv"), run)
         if len(rescored):
             save_csv(rescored, OUT.csv("rq2_recoverability_rescored.csv"), run)
         if fits:

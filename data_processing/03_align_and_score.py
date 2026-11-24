@@ -429,18 +429,21 @@ def score_sessions(actions, cal, sample, reports):
         log = build_log(g)
         pos_of = {idx: i for i, idx in enumerate(log.indices)}
         fixed: list = []
-        strict, lenient = [], []
+        strict, lenient, strict_ps = [], [], []
         if n_claims:
             fixed = corrected_one_to_one(c, log)
             strict, lenient = one_to_many(c, log)
-            for m in strict_matches(c, log):
-                cr = c.iloc[m["claim_pos"]]
-                match_rows.append({"session_id": sid, "claim_index": int(cr.claim_index), **m})
-        cov = {"1to1": np.zeros(n, bool), "strict": np.zeros(n, bool), "lenient": np.zeros(n, bool)}
+            strict_ps, _ = one_to_many(c, log, path_segments=True)
+            for bound, ps in (("strict", False), ("strict with path segments", True)):
+                for m in strict_matches(c, log, path_segments=ps):
+                    cr = c.iloc[m["claim_pos"]]
+                    match_rows.append({"bound": bound, "session_id": sid, "claim_index": int(cr.claim_index), **m})
+        cov = {"1to1": np.zeros(n, bool), "strict": np.zeros(n, bool), "lenient": np.zeros(n, bool),
+               "strict_ps": np.zeros(n, bool)}
         for i in fixed:
             if i is not None and i in pos_of:
                 cov["1to1"][pos_of[i]] = True
-        for rows, key in ((strict, "strict"), (lenient, "lenient")):
+        for rows, key in ((strict, "strict"), (lenient, "lenient"), (strict_ps, "strict_ps")):
             for r in rows:
                 cov[key][r] = True
         row = {"session_id": sid, "n_actions": n, "n_claims": n_claims, "zero_claim_report": n_claims == 0,
@@ -459,20 +462,29 @@ def score_sessions(actions, cal, sample, reports):
             for j, (cr, fx) in enumerate(zip(c.itertuples(), fixed)):
                 claim_rows.append({"session_id": sid, "claim_index": int(cr.claim_index), "corrected_index": fx,
                                    "strict_indices": json.dumps([log.indices[k] for k in strict[j]]),
-                                   "lenient_indices": json.dumps([log.indices[k] for k in lenient[j]])})
+                                   "lenient_indices": json.dumps([log.indices[k] for k in lenient[j]]),
+                                   "strict_ps_indices": json.dumps([log.indices[k] for k in strict_ps[j]])})
         act_rows.append(pd.DataFrame({"session_id": sid, "action_index": log.indices, "fine_type": log.fine,
                                       "irreversible": g.irreversible.to_numpy(),
+                                      "irreversible_tight": g.irreversible_tight.to_numpy(),
                                       "covered_1to1": cov["1to1"], "covered_strict": cov["strict"],
-                                      "covered_lenient": cov["lenient"]}))
+                                      "covered_lenient": cov["lenient"], "covered_strict_ps": cov["strict_ps"]}))
     acts = pd.concat(act_rows, ignore_index=True) if act_rows else pd.DataFrame()
     return pd.DataFrame(sess), pd.DataFrame(claim_rows), acts, pd.DataFrame(match_rows)
 
 
 def strict_rule_table(matches: pd.DataFrame) -> pd.DataFrame:
-    """Claim-action pairs each target rule contributes to the strict bound, and those it alone explains."""
-    cols = ["rule", "pairs", "pairs_only_this_rule", "tokens"]
+    """Claim-action pairs each target rule contributes to each strict bound, and those it alone explains."""
+    cols = ["bound", "rule", "pairs", "pairs_only_this_rule", "tokens"]
     if not len(matches):
         return pd.DataFrame(columns=cols)
+    if "bound" in matches:
+        return pd.concat([_rule_table(g).assign(bound=b) for b, g in matches.groupby("bound")], ignore_index=True)[cols]
+    return _rule_table(matches).assign(bound="strict")[cols]
+
+
+def _rule_table(matches: pd.DataFrame) -> pd.DataFrame:
+    cols = ["rule", "pairs", "pairs_only_this_rule", "tokens"]
     pair = ["session_id", "claim_index", "action_index"]
     rules_per_pair = matches.groupby(pair).rule.agg(lambda r: frozenset(r))
     rows = []
@@ -487,6 +499,10 @@ def strict_rule_table(matches: pd.DataFrame) -> pd.DataFrame:
 
 def strict_match_sample(matches: pd.DataFrame, cal: pd.DataFrame, actions: pd.DataFrame, seed: int,
                         n: int = 20) -> pd.DataFrame:
+    if not len(matches):
+        return pd.DataFrame()
+    if "bound" in matches:
+        matches = matches[matches.bound == "strict"]
     if not len(matches):
         return pd.DataFrame()
     pick = matches.drop_duplicates(["session_id", "claim_index", "action_index"]).sample(
@@ -616,6 +632,7 @@ def corrected_main(args, cfg, run) -> int:
     run.summary({"sessions": len(table), "claims": len(out_cal),
                  "mean omission (one-to-one)": f"{sess.omission_1to1.mean():.3f}",
                  "mean omission (strict)": f"{sess.omission_strict.mean():.3f}",
+                 "mean omission (strict with path segments)": f"{sess.omission_strict_ps.mean():.3f}",
                  "mean omission (lenient)": f"{sess.omission_lenient.mean():.3f}"})
     run.done()
     return 0

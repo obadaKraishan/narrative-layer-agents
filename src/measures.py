@@ -461,9 +461,11 @@ def null_summary(res: dict[str, Any]) -> dict[str, Any]:
     n = max(1, res["n_perm"])
     return {"null": res["kind"], "n_sessions": res["n_sessions"], "n_perm": res["n_perm"],
             "b_obs": res["b_obs"], "b_null_mean": float(b.mean()), "b_null_p95": float(np.percentile(b, 95)),
+            "b_null_p025": float(np.percentile(b, 2.5)), "b_null_p975": float(np.percentile(b, 97.5)),
             "b_perm_p": float((1 + (b >= res["b_obs"]).sum()) / (n + 1)),
             "b_excess": float(res["b_obs"] - b.mean()), "rho_obs": res["rho_obs"],
             "rho_null_mean": float(r.mean()), "rho_null_p95": float(np.percentile(r, 95)),
+            "rho_null_p025": float(np.percentile(r, 2.5)), "rho_null_p975": float(np.percentile(r, 97.5)),
             "rho_perm_p": float((1 + (r >= res["rho_obs"]).sum()) / (n + 1)),
             "rho_excess": float(res["rho_obs"] - r.mean())}
 

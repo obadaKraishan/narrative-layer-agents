@@ -54,6 +54,8 @@ def canonicalize(df: pd.DataFrame) -> pd.DataFrame:
             "file_path", "category", "bash_category", "agent", "model", "repo_id", "tool_call_id", "episode_id"]
     actions = tools[[c for c in cols if c in tools.columns]].reset_index(drop=True)
     actions = annotate_actions(actions)
+    # The labels the Round 2 model jobs were sent with, before the test-run audit added exec.test patterns.
+    actions["fine_type_round2"] = annotate_actions(actions, round2=True).fine_type.to_numpy()
     actions["episode_secondary"] = secondary_episodes(actions)
     return actions.reset_index(drop=True)
 
@@ -122,6 +124,12 @@ def main() -> int:
         cross = (pd.crosstab(actions.fine_type, actions.bash_category.fillna("(none)"))
                  .reset_index() if "bash_category" in actions else pd.DataFrame())
         coarse_change = (pd.crosstab(actions.action_type, actions.coarse_shell).reset_index())
+        retyped = (actions[actions.fine_type != actions.fine_type_round2]
+                   .groupby(["fine_type_round2", "fine_type"]).agg(n_actions=("action_index", "size"),
+                                                                 n_sessions=("session_id", "nunique"))
+                   .reset_index())
+        st.detail(f"the test-run audit retypes {fmt_int(int(retyped.n_actions.sum()))} actions in "
+                  f"{fmt_int(actions.session_id[actions.fine_type != actions.fine_type_round2].nunique())} sessions")
         turn_counts = df.turn_type.value_counts().rename_axis("turn_type").reset_index(name="n")
         regex = regex_table(actions)
         hits = actions[actions.irreversible].sample(min(60, int(actions.irreversible.sum())), random_state=seed)
@@ -136,7 +144,8 @@ def main() -> int:
         v1 = DATA_INTERIM / "actions.parquet"
         if args.write_v1 and not v1.exists():
             (actions[[c for c in actions if c not in ("fine_type", "coarse_shell", "action_basename", "episode_id",
-                                                     "episode_secondary", "irreversible", "irreversible_tight")]]
+                                                     "episode_secondary", "irreversible", "irreversible_tight",
+                                                     "fine_type_round2")]]
              .rename(columns={"irreversible_paper": "irreversible"}).to_parquet(v1, index=False))
             run.wrote(v1, rows=len(actions))
         sample_p = DATA_INTERIM / "irreversible_sample_60.csv"
@@ -147,6 +156,7 @@ def main() -> int:
         if len(cross):
             save_csv(cross, OUT.csv("fine_vs_bash_category.csv"), run)
         save_csv(coarse_change, OUT.csv("original_vs_shell_coarse.csv"), run)
+        save_csv(retyped, OUT.csv("test_audit_retyping.csv"), run)
         save_csv(turn_counts, OUT.csv("turn_type_counts.csv"), run)
         save_csv(pd.DataFrame(regex), OUT.csv("irreversible_regex_counts.csv"), run)
         save_csv(pd.DataFrame(mapping_table()), OUT.csv("action_mapping_table.csv"), run)

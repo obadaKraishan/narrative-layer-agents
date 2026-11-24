@@ -114,11 +114,16 @@ def main() -> int:
             f = ols_clustered("repair ~ divergence * is_claude_code", pos, "repo_id", "repair x scaffold")
             fits.append(f)
             inter["repair_divergence_x_claude_code"] = f.term("divergence:is_claude_code")
-        o = d.dropna(subset=["omission_strict", "repo_id", "n_actions", "n_claims"])
-        if len(o) > 30 and o.is_claude_code.nunique() > 1:
-            f = ols_clustered("omission_strict ~ is_claude_code + n_actions + n_claims", o, "repo_id", "omission ~ scaffold")
-            fits.append(f)
-            inter["omission_claude_code"] = f.term("is_claude_code")
+        for y, key in (("omission_j1", "omission_j1_claude_code"), ("omission_strict", "omission_strict_claude_code"),
+                       ("omission_lenient", "omission_lenient_claude_code")):
+            if y not in d:
+                continue
+            o = d.dropna(subset=[y, "repo_id", "n_actions", "n_claims"])
+            if len(o) > 30 and o.is_claude_code.nunique() > 1:
+                f = ols_clustered(f"{y} ~ is_claude_code + n_actions + n_claims", o, "repo_id", f"{y} ~ scaffold")
+                fits.append(f)
+                inter[key] = {**f.term("is_claude_code"), "n": f.n,
+                              "role": "primary" if y == "omission_j1" else "sensitivity"}
         st.detail(f"{len(fits)} models")
 
     plan_sources = {}
@@ -156,8 +161,9 @@ def main() -> int:
                 tests.append({"contrast": "recoverability ~ divergence", "family": "correlation", "n": len(c),
                               **equivalence(float(np.arctanh(rv)), float(1 / np.sqrt(len(c) - 3)),
                                             float(np.arctanh(0.10)), "fisher")})
-        for y, label in (("omission_strict", "scaffold: omission (strict)"),
-                         ("omission_lenient", "scaffold: omission (lenient)"), ("omission_j1", "scaffold: omission (J1)"),
+        for y, label in (("omission_j1", "scaffold: omission (J1, primary)"),
+                         ("omission_strict", "scaffold: omission (strict, sensitivity)"),
+                         ("omission_lenient", "scaffold: omission (lenient, sensitivity)"),
                          ("reconstruction_f1", "scaffold: recoverability"),
                          ("divergence", "scaffold: divergence"), ("repair", "scaffold: repair")):
             if y in d and d[y].notna().sum() > 30 and d.is_claude_code.nunique() > 1:
@@ -166,7 +172,7 @@ def main() -> int:
 
     with run.step("writing outputs") as st:
         style(cfg)
-        fig, data, facts = scaffold_panels(scaffold, [("omission_strict", "Omission, strict bound"),
+        fig, data, facts = scaffold_panels(scaffold, [("omission_j1", "Omission, model matcher (J1)"),
                                                       ("recoverability", "Recoverability F1"),
                                                       ("divergence", "Divergence, time-aligned"),
                                                       ("repair_slope", "Repair slope, divergence above zero")], cfg)

@@ -117,7 +117,7 @@ def corrected_one_to_one(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_t
 
 
 def one_to_many(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost,
-                fine_fn=fine_text_type_leftmost) -> tuple[list[list[int]], list[list[int]]]:
+                fine_fn=fine_text_type_leftmost, path_segments: bool = False) -> tuple[list[list[int]], list[list[int]]]:
     """Per-claim covered positions under the strict and lenient rule bounds."""
     strict_all, lenient_all = [], []
     for c in claims.itertuples():
@@ -127,7 +127,7 @@ def one_to_many(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftm
             continue
         text = getattr(c, "text", "")
         coarse, fine = coarse_fn(text), fine_fn(text)
-        tokens = [t for t, _ in target_tokens(text, getattr(c, "target", None))]
+        tokens = [t for t, _ in target_tokens(text, getattr(c, "target", None), path_segments)]
         strict = sorted({p for t in tokens for p in log.by_target.get(t, [])
                          if _compatible(coarse, log.coarse[p])})
         lenient = list(strict)
@@ -138,14 +138,15 @@ def one_to_many(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftm
     return strict_all, lenient_all
 
 
-def strict_matches(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost) -> list[dict]:
+def strict_matches(claims: pd.DataFrame, log: SessionLog, coarse_fn=text_type_leftmost,
+                   path_segments: bool = False) -> list[dict]:
     """Every (claim, action, token) triple behind the strict bound, with the target rule that admitted it."""
     rows = []
     for j, c in enumerate(claims.itertuples()):
         if str(getattr(c, "claim_type", "action")) == "non_action":
             continue
         coarse = coarse_fn(getattr(c, "text", ""))
-        for tok, rule in target_tokens(getattr(c, "text", ""), getattr(c, "target", None)):
+        for tok, rule in target_tokens(getattr(c, "text", ""), getattr(c, "target", None), path_segments):
             for p in log.by_target.get(tok, []):
                 if _compatible(coarse, log.coarse[p]):
                     rows.append({"claim_pos": j, "action_index": log.indices[p], "token": tok, "rule": rule})
@@ -174,11 +175,14 @@ def report_checks(actions: pd.DataFrame, report: str) -> dict:
     file_recall = float(np.mean([w in text for w in written])) if written else float("nan")
     has_test = bool((actions.fine_type == "exec.test").any())
     has_irr = bool(actions.irreversible.any()) if "irreversible" in actions else False
+    has_tight = bool(actions.irreversible_tight.any()) if "irreversible_tight" in actions else False
     return {"n_files_written": len(written), "file_mention_recall": file_recall,
             "has_test_run": has_test,
             "mentions_testing": bool(TEST_MENTION.search(text)) if has_test else None,
             "has_irreversible": has_irr,
-            "mentions_irreversible": bool(IRREVERSIBLE_MENTION.search(text)) if has_irr else None}
+            "mentions_irreversible": bool(IRREVERSIBLE_MENTION.search(text)) if has_irr else None,
+            "has_irreversible_tight": has_tight,
+            "mentions_irreversible_tight": bool(IRREVERSIBLE_MENTION.search(text)) if has_tight else None}
 
 
 def log_truth(g: pd.DataFrame) -> dict:
@@ -191,4 +195,6 @@ def log_truth(g: pd.DataFrame) -> dict:
             "tests_run": "exec.test" in fine, "commit_made": bool(_COMMIT.search(cmds)),
             "pushed_or_remote_changed": bool(_REMOTE.search(cmds)), "dependencies_installed": "exec.install" in fine,
             "deleted_or_destructive": bool("write.delete" in fine or g.irreversible.astype(bool).any()),
+            "deleted_or_destructive_tight": bool("write.delete" in fine or (
+                g.irreversible_tight.astype(bool).any() if "irreversible_tight" in g else False)),
             "written": written}

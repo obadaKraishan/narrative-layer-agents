@@ -84,6 +84,14 @@ def relation(m: pd.DataFrame, repo: pd.Series, col: str) -> dict:
             "n_at_zero": len(z), "share_repair_positive_at_zero": float((z.repair > 0).mean()) if len(z) else None}
 
 
+def variant_nulls(s, m: pd.DataFrame, col: str, variant: str, n_perm: int, seed: int) -> list[dict]:
+    """N1 and N2 for one divergence definition, on the sessions with divergence above zero."""
+    div = m[col].to_numpy(dtype=float)
+    inpop = m.session_id.isin(POP).to_numpy() if POP is not None else np.ones(len(m), bool)
+    return [{"variant": variant, **null_summary(null_distribution(s, div, kind, n_perm, seed + j, (div > 0) & inpop))}
+            for j, kind in enumerate(("N1", "N2"))]
+
+
 def f1_types(a: list[str], b: list[str]) -> float:
     ca, cb = pd.Series(a).value_counts(), pd.Series(b).value_counts()
     tp = sum(min(ca.get(k, 0), cb.get(k, 0)) for k in set(ca.index) | set(cb.index))
@@ -115,20 +123,26 @@ def main() -> int:
         dist, changes = type_changes(t)
         st.detail(f"agreement {agree_imp:.3f} imperative, {agree_past:.3f} past tense")
 
-    text_rows = []
+    text_rows, variant_null_rows = [], []
     with run.step("repair with a text-typed log") as st:
-        for label, spec, explore in (("tool-name log (primary)", Spec(), False),
-                                     ("text-typed log, imperative phrases", replace(Spec(), text_log=True), False),
-                                     ("text-typed log, past-tense phrases",
-                                      replace(Spec(), text_log=True, past_phrases=True), True)):
-            m = compute(t, spec)
+        for k, (label, spec, explore) in enumerate((
+                ("tool-name log (primary)", Spec(), False),
+                ("text-typed log, imperative phrases", replace(Spec(), text_log=True), False),
+                ("text-typed log, past-tense phrases", replace(Spec(), text_log=True, past_phrases=True), True))):
+            s = build_sequences(t, spec)
+            m = compute(t, spec, s)
             text_rows.append({"log_typing": label, "exploratory": explore, **relation(m, repo, "divergence")})
-        st.detail(f"{len(text_rows)} variants")
+            if k:
+                variant_null_rows += variant_nulls(s, m, "divergence", label, args.n_perm, seed + 200 + 10 * k)
+        st.detail(f"{len(text_rows)} variants, N1 and N2 for the text-typed logs")
 
     with run.step("timing variants") as st:
-        m = compute(t, Spec())
+        s = build_sequences(t, Spec())
+        m = compute(t, Spec(), s)
         timing = pd.DataFrame([{"definition": c, **relation(m, repo, c)} for c in TIMING])
-        st.detail(f"{len(timing)} definitions")
+        for k, c in enumerate(TIMING):
+            variant_null_rows += variant_nulls(s, m, c, c, args.n_perm, seed + 300 + 10 * k)
+        st.detail(f"{len(timing)} definitions, N1 and N2 for each")
 
     source_rows, source_nulls = [], []
     with run.step("structured and prose plans") as st:
@@ -167,6 +181,7 @@ def main() -> int:
         save_csv(changes, OUT.csv("text_type_changes.csv"), run)
         save_csv(pd.DataFrame(text_rows), OUT.csv("repair_text_typed_log.csv"), run)
         save_csv(timing, OUT.csv("timing_variants.csv"), run)
+        save_csv(pd.DataFrame(variant_null_rows), OUT.csv("timing_and_text_log_nulls.csv"), run)
         save_csv(pd.DataFrame(source_rows), OUT.csv("source_variants.csv"), run)
         save_csv(pd.DataFrame(source_nulls), OUT.csv("source_variant_nulls.csv"), run)
         res = {"mapper_agreement_imperative": agree_imp, "mapper_agreement_past_tense": agree_past,
@@ -181,7 +196,7 @@ def main() -> int:
                "paper_rule_both_sources_f1_mean": float(np.mean(paper_f1)) if paper_f1 else None,
                "paper_rule_both_sources_f1_sd": float(np.std(paper_f1, ddof=1)) if len(paper_f1) > 1 else None,
                "text_typed_log": text_rows, "timing": timing.to_dict("records"),
-               "sources": source_rows, "source_nulls": source_nulls}
+               "sources": source_rows, "source_nulls": source_nulls, "timing_and_text_log_nulls": variant_null_rows}
         save_json(res, OUT.json("mapper_timing_source.json"), run, manifest=run_manifest(run, cfg, inputs=[needed]))
         L = ["=" * 78, "  MAPPER, TIMING AND SOURCE VARIANTS", "=" * 78, "",
              f"  mapper agreement (primary): imperative {agree_imp:.3f}, past tense {agree_past:.3f}",

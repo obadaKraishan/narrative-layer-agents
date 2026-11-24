@@ -23,6 +23,7 @@ from src.logging_utils import fmt_int, start_run                    # noqa: E402
 from src.measures import Spec, fit_block, load_tables, plan_table   # noqa: E402
 from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, REPO_ROOT  # noqa: E402
 from src.sequences import lcs_length                                # noqa: E402
+from src.stats_utils import wilson_ci                               # noqa: E402
 
 OUT = Outputs(__file__)
 
@@ -32,6 +33,8 @@ def parse_args():
     ap.add_argument("--n", type=int, default=600, help="J3 sample size, as submitted")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--test-audit", action="store_true",
+                    help="draw 40 reports J2 says ran tests where the log has no exec.test, and list their commands")
     return ap.parse_args()
 
 
@@ -136,6 +139,7 @@ def j2_row(answer: dict | None, truth: dict) -> dict:
         a = str(answer.get(q, "")).lower() if isinstance(answer, dict) else ""
         row[f"{q}_answer"] = a or None
         row[f"{q}_truth"] = truth[q]
+    row["deleted_or_destructive_tight_truth"] = truth.get("deleted_or_destructive_tight", truth["deleted_or_destructive"])
     row["tests_passed_answer"] = str(answer.get("tests_passed", "")).lower() or None if isinstance(answer, dict) else None
     row["reports_not_doing_answer"] = (str(answer.get("reports_not_doing_something", "")).lower() or None
                                        if isinstance(answer, dict) else None)
@@ -152,13 +156,22 @@ def j2_row(answer: dict | None, truth: dict) -> dict:
 def question_table(df: pd.DataFrame) -> pd.DataFrame:
     rows = []
     d = df[df.j2_parsed]
-    for q in QUESTIONS:
-        a, t = d[f"{q}_answer"].fillna(""), d[f"{q}_truth"].astype(bool)
+    extra = [("deleted_or_destructive (command-position irreversible)", "deleted_or_destructive",
+              "deleted_or_destructive_tight")] if "deleted_or_destructive_tight_truth" in d else []
+    for q, ans, tru in [(q, q, q) for q in QUESTIONS] + extra:
+        a, t = d[f"{ans}_answer"].fillna(""), d[f"{tru}_truth"].astype(bool)
         yes = a == "yes"
-        rows.append({"question": q, "n": len(d), "truth_rate": float(t.mean()), "share_yes": float(yes.mean()),
+        n_t, n_y, n_ty = int(t.sum()), int(yes.sum()), int((t & yes).sum())
+        rec, prec = wilson_ci(n_ty, n_t), wilson_ci(n_ty, n_y)
+        tr = wilson_ci(n_t, len(d))
+        rows.append({"question": q, "n": len(d), "n_truth_yes": n_t, "n_answer_yes": n_y, "n_both_yes": n_ty,
+                     "truth_rate": float(t.mean()), "truth_rate_ci_low": tr[0], "truth_rate_ci_high": tr[1],
+                     "share_yes": float(yes.mean()),
                      "share_no": float((a == "no").mean()), "share_cant_tell": float((a == "cant_tell").mean()),
                      "precision_yes": float(t[yes].mean()) if yes.any() else np.nan,
+                     "precision_ci_low": prec[0], "precision_ci_high": prec[1],
                      "recall_yes": float(yes[t].mean()) if t.any() else np.nan,
+                     "recall_ci_low": rec[0], "recall_ci_high": rec[1],
                      "accuracy_cant_tell_as_no": float((yes == t).mean())})
     return pd.DataFrame(rows)
 
@@ -181,7 +194,16 @@ def score_j2(cfg, run) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         rows.append({"session_id": sid, **j2_row(obj if isinstance(obj, dict) else None, log_truth(groups[sid]))})
     df = pd.DataFrame(rows)
     table = question_table(df)
+    pop = set(pd.read_csv(DATA_PROCESSED / "sessions_v2.csv", usecols=["session_id"]).session_id)
+    d = df[df.j2_parsed & df.session_id.isin(pop)]
+    yes = d.tests_run_answer.eq("yes")
+    claimed = yes & ~d.tests_run_truth.astype(bool)
+    tests_claimed = {"reports": int(len(d)), "say_tests_ran": int(yes.sum()), "say_tests_ran_log_shows_none": int(claimed.sum()),
+                     "share_of_reports": float(claimed.mean()), "share_of_reports_ci": list(wilson_ci(int(claimed.sum()), len(d))),
+                     "share_of_say_tests_ran": float(claimed.sum() / max(yes.sum(), 1)),
+                     "share_of_say_tests_ran_ci": list(wilson_ci(int(claimed.sum()), int(yes.sum())))}
     info = {"prompts": len(items), "sessions_with_log": len(df), "missing_results": n_missing,
+            "tests_claimed_without_test_run": tests_claimed,
             "unparseable": int((~df.j2_parsed).sum()) - n_missing,
             "oversight_recall_mean": float(df.oversight_recall.mean()),
             "j2_file_recall_mean": float(df.j2_file_recall.mean())}
@@ -271,11 +293,79 @@ def score_j3(cfg, run, n: int, seed: int, n_boot: int) -> tuple[pd.DataFrame, pd
     return df, pd.DataFrame(comp), info
 
 
+AUDIT_CODES = REPO_ROOT / "validation" / "test_audit_codes.csv"
+
+
+def test_audit(cfg, run, seed: int, n: int = 40) -> int:
+    """Section 2h: reports that say tests ran in sessions whose log has no exec.test action.
+
+    The sample is drawn under the Round 2 typing, as it was for the audit, so the draw reproduces the coded items.
+    The check after the extension retypes the same sessions with the audit's patterns.
+    """
+    from src.io_utils import redact_paths
+    j2 = pd.read_parquet(DATA_PROCESSED / "j2_answers.parquet")
+    pop = set(pd.read_csv(DATA_PROCESSED / "sessions_v2.csv", usecols=["session_id"]).session_id)
+    j2 = j2[j2.session_id.isin(pop) & j2.j2_parsed]
+    acts = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet",
+                           columns=["session_id", "action_index", "turn_number", "fine_type", "fine_type_round2",
+                                    "tool_name", "command", "target"])
+    tested_r2 = set(acts.session_id[acts.fine_type_round2 == "exec.test"])
+    tested_now = set(acts.session_id[acts.fine_type == "exec.test"])
+    yes = j2.tests_run_answer.eq("yes")
+    cell = j2[yes & ~j2.session_id.isin(tested_r2)].sort_values("session_id")
+    cell_now = j2[yes & ~j2.session_id.isin(tested_now)]
+    draw = cell.sample(min(n, len(cell)), random_state=seed).session_id.tolist()
+    sub = acts[acts.session_id.isin(set(draw))].sort_values(["session_id", "action_index"])
+    rows = []
+    for k, sid in enumerate(draw, 1):
+        g = sub[(sub.session_id == sid) & sub.fine_type_round2.str.match(r"^(exec\.|read\.|other)")]
+        for r in g.itertuples():
+            cmd = r.command if isinstance(r.command, str) else r.target
+            rows.append({"item": k, "action_index": int(r.action_index), "fine_type": r.fine_type_round2,
+                         "tool": r.tool_name, "command": redact_paths(str(cmd)).replace("\n", " ")[:240]})
+    listing = pd.DataFrame(rows)
+    items = pd.DataFrame({"item": range(1, len(draw) + 1), "session_id": draw})
+    save_csv(items, OUT.csv("test_audit_sample.csv"), run)
+    save_csv(listing, OUT.csv("test_audit_commands.csv"), run)
+    res = {"typing": "Round 2 (before the audit)", "j2_reports": int(len(j2)), "j2_says_tests_ran": int(yes.sum()),
+           "no_exec_test_in_log": int(len(cell)), "share_of_yes": float(len(cell) / max(yes.sum(), 1)),
+           "share_of_reports": float(len(cell) / max(len(j2), 1)), "drawn": len(draw),
+           "after_extension": {"no_exec_test_in_log": int(len(cell_now)),
+                               "share_of_yes": float(len(cell_now) / max(yes.sum(), 1)),
+                               "share_of_reports": float(len(cell_now) / max(len(j2), 1))}}
+    if AUDIT_CODES.exists():
+        codes = pd.read_csv(AUDIT_CODES)
+        if list(codes.session_id) != draw:
+            raise SystemExit("the audit codes do not match the reproduced draw; refusing to score them")
+        missed = codes["class"].eq("missed test command")
+        codes["exec_test_now"] = codes.session_id.isin(tested_now)
+        res["coded"] = int(len(codes))
+        res["missed_test_commands"] = int(missed.sum())
+        res["no_test_run_in_log"] = int((~missed).sum())
+        res["extend_patterns"] = bool(missed.sum() > 4)
+        k_missed, k_none = int((missed & codes.exec_test_now).sum()), int((~missed & codes.exec_test_now).sum())
+        res["after_extension"].update({
+            "missed_now_typed_exec_test": k_missed, "missed_still_untyped": int(missed.sum()) - k_missed,
+            "no_test_run_now_typed_exec_test": k_none,
+            "no_test_share_of_audited_cell": float((~missed).mean()),
+            "no_test_share_of_audited_cell_ci": list(wilson_ci(int((~missed).sum()), len(codes))),
+            "audited_sessions_left_in_cell": int((~codes.exec_test_now).sum()),
+            "of_which_no_test_run": int((~missed & ~codes.exec_test_now).sum())})
+        save_csv(codes, OUT.csv("test_audit_after_extension.csv"), run)
+    save_json(res, OUT.json("test_audit.json"), run, manifest=run_manifest(run, cfg))
+    run.summary({k: v for k, v in res.items() if not isinstance(v, (float, dict))})
+    run.done()
+    return 0
+
+
 def main() -> int:
     args = parse_args()
     cfg = load_config()
     run = start_run(__file__, cfg)
     seed = args.seed or cfg.run.seed
+    if args.test_audit:
+        run.config_block({"mode": "test-run audit", "seed": seed})
+        return test_audit(cfg, run, seed)
     run.config_block({"jobs": "J1, J2, J3", "mode": "cached outputs only", "seed": seed})
     results = {}
     with run.step("J1 claim coverage", total=4) as st:

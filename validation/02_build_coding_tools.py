@@ -62,6 +62,8 @@ def parse_args():
     ap.add_argument("--t5-only", action="store_true",
                     help="build only T5 from the September plan codes; leaves every other sample untouched")
     ap.add_argument("--redraw", action="store_true", help="replace samples that already exist")
+    ap.add_argument("--relabel-t3", action="store_true",
+                    help="record the current fine type and irreversible flags of the T3 items already sampled")
     return ap.parse_args()
 
 
@@ -291,6 +293,24 @@ def main() -> int:
         save_json(res, OUT.json("t5_summary.json"), run, manifest=run_manifest(run, cfg))
         save_csv(pd.DataFrame(res["by_status"]), OUT.csv("plan_carryover_summary.csv"), run)
         run.summary({"T5 items": res["items"], **{f"mode {k}": v for k, v in res["modes"].items()}})
+        run.done()
+        return 0
+    if args.relabel_t3:
+        sample_p = out_dir / "samples" / "T3_sample.csv"
+        if not sample_p.exists():
+            run.fail(f"{rel(sample_p)} not found", "build the tools first")
+        t3 = pd.read_csv(sample_p)
+        acts = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet",
+                               columns=["session_id", "action_index", "fine_type", "irreversible", "irreversible_tight"])
+        lab = t3.merge(acts, on=["session_id", "action_index"], how="left")
+        lab["label_now"] = np.where(lab.category == "irreversible", np.where(lab.irreversible, "irreversible", "not irreversible"),
+                                    lab.fine_type)
+        lab["label_changed"] = lab.label_now != lab.category
+        lab.drop(columns=["session_id"]).to_csv(out_dir / "samples" / "T3_labels.csv", index=False)
+        summary = lab.groupby(["category", "label_now"]).size().rename("items").reset_index()
+        save_csv(summary, OUT.csv("t3_relabel.csv"), run)
+        run.summary({"T3 items": len(lab), "labels changed": int(lab.label_changed.sum()),
+                     "irreversible items also command-position": int((lab.category.eq("irreversible") & lab.irreversible_tight).sum())})
         run.done()
         return 0
     if (out_dir / "samples" / "T1_sample.csv").exists() and not (args.redraw or args.demo):

@@ -161,9 +161,12 @@ def test_ties_go_to_the_more_specific_type():
     assert fine_text_type_leftmost("create a new file") == "write.create"
 
 
-def test_strict_targets_follow_the_three_rules():
+def test_strict_targets_follow_the_rules():
     got = dict(target_tokens("Updated `src/handlers/auth.py` and ran `npm test`", None))
-    assert got == {"auth.py": "basename", "handlers": "path_segment"}
+    assert got == {"auth.py": "basename"}
+    with_segments = dict(target_tokens("Updated `src/handlers/auth.py` and ran `npm test`", None, True))
+    assert with_segments == {"auth.py": "basename", "handlers": "path_segment"}
+    assert dict(target_tokens("Ran `pytest tests/unit`", None)) == {"pytest": "command_token"}
     assert dict(target_tokens("Added `parse_config` helper", None)) == {"parse_config": "command_token"}
     assert dict(target_tokens("ran `git status` in `src`", None)) == {"status": "command_token"}
     assert target_tokens("No file named here", None) == ()
@@ -172,3 +175,30 @@ def test_strict_targets_follow_the_three_rules():
 def test_action_tokens_include_path_segments():
     assert {"auth.py", "handlers", "src"} <= action_tokens("/repo/src/handlers/auth.py", None)
     assert {"pytest", "tests", "unit"} <= action_tokens(None, "cd /repo && pytest tests/unit -q")
+
+
+@pytest.mark.parametrize("cmd,expected", [
+    ("pnpm --filter @x/nimbus test", "exec.test"), ("pnpm --filter api test -- --testPathPattern=a.spec", "exec.test"),
+    ("mise run test", "exec.test"), ("mise test", "exec.test"), ("mise run test:ci 2>&1", "exec.test"),
+    ("npx nx test web", "exec.test"), ("doppler run --config ci -- turbo run lint check-types test build", "exec.test"),
+    ("make check", "exec.test"), ("uv run python -m pytest -q", "exec.test"), ("yarn workspace @x/y test", "exec.test"),
+    ("pnpm vitest run", "exec.test"), ("mise exec -- go test ./...", "exec.test"), ("nx affected --target=test", "exec.test"),
+    # The audit's patterns only add exec.test; other types stay as in Round 2.
+    ("turbo run build", "exec.run"), ("mise run lint:go", "exec.run"), ("npm --prefix client run typecheck", "exec.run"),
+    ("pnpm check", "exec.run"), ("bun run verify", "exec.run"), ("pnpm db:generate", "exec.run"),
+])
+def test_audit_test_patterns(cmd, expected):
+    assert classify_shell(cmd) == expected
+
+
+@pytest.mark.parametrize("cmd", ["pnpm --filter api test", "mise run test", "make check", "pnpm vitest run",
+                                 "doppler run -- npm test", "nx affected --target=test"])
+def test_round2_typing_predates_the_audit(cmd):
+    assert classify_shell(cmd) == "exec.test"
+    assert classify_shell(cmd, round2=True) != "exec.test"
+
+
+@pytest.mark.parametrize("cmd", ["pytest -q", "npm test", "python -m pytest", "npx vitest run", "cargo test"])
+def test_round2_typing_keeps_the_old_test_patterns(cmd):
+    assert classify_shell(cmd, round2=True) == classify_shell(cmd) == "exec.test"
+
