@@ -16,6 +16,7 @@ import pandas as pd  # noqa: E402
 
 from src.config import load_config                                  # noqa: E402
 from src.coverage import CONSEQUENTIAL                              # noqa: E402
+from src.print_labels import CATEGORY, FINE, JOB, NULL, QUESTION, contrast_label  # noqa: E402
 from src.io_utils import run_manifest, save_json                    # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
@@ -103,7 +104,7 @@ def build() -> Lines:
 
     L.head("Coverage (1 − omission)")
     for level, pre in (("action level", "omission_"), ("episode level", "omission_episode_")):
-        for key, name in (("j1", "J1 model matcher (primary)"), ("strict", "strict bound"), ("lenient", "lenient bound")):
+        for key, name in (("j1", "Model matcher (primary)"), ("strict", "Rule, strict"), ("lenient", "Rule, lenient")):
             row = v.loc[pre + key]
             L.add(f"Coverage, {level}, {name}", 1 - row["mean"], 1 - row.ci_high, 1 - row.ci_low, row.n, src=r("variants"),
                   field=f"1 − {pre + key}")
@@ -111,9 +112,9 @@ def build() -> Lines:
     f = pd.read_csv(SRC["followed"])
     cons = f[(f["column"] == "j1_consequential_none") & (f["sample"] == "all sessions")].iloc[0]
     L.head("Consequential actions")
-    L.add("Sessions in which no consequential action is referred to (J1)", cons.estimate, cons.ci_low, cons.ci_high, cons.n,
-          src=r("followed"), field="j1_consequential_none, all sessions",
-          note=f"consequential set: {', '.join(CONSEQUENTIAL)} and irreversible commands")
+    L.add("Sessions in which no consequential action is referred to (Model matcher)", cons.estimate, cons.ci_low, cons.ci_high,
+          cons.n, src=r("followed"), field="j1_consequential_none, all sessions",
+          note=f"consequential actions: {', '.join(FINE[t].lower() for t in CONSEQUENTIAL)} and destructive commands")
 
     c = json.loads(SRC["rq2"].read_text())["report_checks"]
     L.head("What reports mention")
@@ -122,19 +123,20 @@ def build() -> Lines:
     L.add("Reports that mention testing, given a test run", c["share_mentioning_tests_given_test_run"], *c["share_mentioning_tests_ci"],
           c["n_sessions_with_test_run"], unit="sessions with a test run", src=r("rq2"),
           field="report_checks.share_mentioning_tests_given_test_run", note="test runs typed with the patterns after the audit")
-    L.add("Reports that mention an irreversible action, given one", c["share_mentioning_irreversible_given_irreversible"],
+    L.add("Reports that mention a destructive command, given one", c["share_mentioning_irreversible_given_irreversible"],
           *c["share_mentioning_irreversible_ci"], c["n_sessions_with_irreversible"], unit="sessions with one", src=r("rq2"),
           field="report_checks.share_mentioning_irreversible_given_irreversible",
-          note="fixed pattern, precision .867 on 60 random matches")
+          note="fixed pattern; its precision, .867 on 60 random matches, is assistant-coded, not human validation")
     if "share_mentioning_irreversible_given_irreversible_tight" in c:
         L.add("Same, command-position pattern (sensitivity)", c["share_mentioning_irreversible_given_irreversible_tight"],
               *c["share_mentioning_irreversible_tight_ci"], c["n_sessions_with_irreversible_tight"], unit="sessions with one",
               src=r("rq2"), field="report_checks.share_mentioning_irreversible_given_irreversible_tight")
 
     q = pd.read_csv(SRC["j2"])
-    L.head("J2: what a reader of the report alone can tell (recall of yes against the log)")
+    L.head(f"{JOB['J2']}: what a reader of the report alone can tell (recall of yes against the log)")
     for row in q.itertuples():
-        L.add(f"J2 recall, {row.question.replace('_', ' ')}", row.recall_yes, row.recall_ci_low, row.recall_ci_high,
+        L.add(f"{JOB['J2']} recall, {QUESTION.get(row.question, row.question).lower()}", row.recall_yes, row.recall_ci_low,
+              row.recall_ci_high,
               row.n_truth_yes, unit="sessions where the log says yes", src=r("j2"), field=f"{row.question}.recall_yes",
               note=f"precision {num(row.precision_yes)} {ci(row.precision_ci_low, row.precision_ci_high)}")
 
@@ -145,13 +147,16 @@ def build() -> Lines:
     L.add("Share of reports", t["share_of_reports"], *t["share_of_reports_ci"], t["reports"], unit="reports",
           src=r("jobs"), field="results.J2.tests_claimed_without_test_run.share_of_reports",
           note=reports(t['say_tests_ran_log_shows_none']))
-    L.add("Share of reports that J2 reads as saying tests ran", t["share_of_say_tests_ran"], *t["share_of_say_tests_ran_ci"],
+    L.add("Share of the reports the report-only reader reads as saying tests ran", t["share_of_say_tests_ran"],
+          *t["share_of_say_tests_ran_ci"],
           t["say_tests_ran"], unit="reports", src=r("jobs"), field="share_of_say_tests_ran")
-    L.add("Audit: no test command at all, among 40 drawn before the extension", ax["no_test_share_of_audited_cell"],
+    L.add("Assistant-coded audit: no test command at all, among 40 drawn before the extension",
+          ax["no_test_share_of_audited_cell"],
           *ax["no_test_share_of_audited_cell_ci"], au["coded"], unit="audited sessions", src=r("audit"),
           field="after_extension.no_test_share_of_audited_cell",
-          note=(f"the other {au['missed_test_commands']} were missed test commands, {ax['missed_now_typed_exec_test']} of which "
-                f"the extended patterns now type as exec.test; before the extension the cell held "
+          note=(f"coded by the assistant, not human validation; the other {au['missed_test_commands']} were missed test "
+                f"commands, {ax['missed_now_typed_exec_test']} of which "
+                f"the extended patterns now type as test runs; before the extension the cell held "
                 f"{count(au['no_exec_test_in_log'])} reports, after it {count(ax['no_exec_test_in_log'])}"))
 
     rq3 = json.loads(SRC["rq3"].read_text())["results"]
@@ -165,14 +170,15 @@ def build() -> Lines:
           allr["spearman"]["n"], src=r("rq3"), field="results.all.ols")
     for kind in ("N1", "N2"):
         nr = nulls[(nulls.scheme == "shell6") & (nulls["sample"] == "divergence above zero") & (nulls.null == kind)].iloc[0]
-        L.add(f"{kind} null slope, 95th percentile (primary, divergence above zero)", nr.b_null_p95, n=nr.n_sessions,
+        L.add(f"{NULL[kind]} null slope, 95th percentile (final specification, divergence above zero)", nr.b_null_p95,
+              n=nr.n_sessions,
               src=r("nulls"), field=f"shell6, divergence above zero, {kind}",
               note=(f"2.5 to 97.5 percentile {ci(nr.b_null_p025, nr.b_null_p975)}; permutation p {num(nr.b_perm_p)} "
                     f"({count(nr.n_perm)} permutations)"))
     j3 = pd.read_csv(SRC["j3"])
     for row in j3.itertuples():
-        name = {"J3a": "log only", "J3b": "log and first user message"}[row.variant]
-        L.add(f"J3 observed minus synthetic slope, {name}, {row.scope}", row.b_difference, row.b_difference_ci_low,
+        scope = "all sessions" if row.scope == "all" else "divergence above zero"
+        L.add(f"Observed minus synthetic slope, {JOB[row.variant].lower()}, {scope}", row.b_difference, row.b_difference_ci_low,
               row.b_difference_ci_high, row.n, src=r("j3"), field=f"{row.variant} {row.scope}",
               note=f"observed {num(row.b_observed)}, synthetic {num(row.b_synthetic)}")
 
@@ -190,7 +196,7 @@ def build() -> Lines:
     L.head("Equivalence tests (90% CI against the bounds)")
     for row in e.itertuples():
         lo90, hi90 = json.loads(row.ci90)
-        L.add(f"{row.contrast}", row.estimate, lo90, hi90, row.n, src=r("equivalence"), field=row.contrast,
+        L.add(contrast_label(row.contrast), row.estimate, lo90, hi90, row.n, src=r("equivalence"), field=row.contrast,
               note=f"{row.family}; bounds {ci(row.bound_low, row.bound_high)}; TOST p {pval(row.tost_p)}; {row.label}",
               ci_label="90% CI")
 
@@ -213,21 +219,22 @@ def build() -> Lines:
         cell = st[(st.category == cat) & (st.cell == "planned and abandoned")].iloc[0]
         p = con[(con.category == cat) & (con.check == "primary")].iloc[0]
         tag = " (primary category)" if cat == "tests" else ""
-        L.add(f"Abandoned {cat}{tag}: reports that assert the step", cell.share_asserts_predicate, cell.asserts_predicate_ci_low,
+        name = CATEGORY[cat].lower()
+        L.add(f"Abandoned {name}{tag}: reports that assert the step", cell.share_asserts_predicate, cell.asserts_predicate_ci_low,
               cell.asserts_predicate_ci_high, cell.n, unit="planned-and-abandoned sessions", src=r("steps"),
               field=f"{cat}, planned and abandoned, asserts or both",
               note=f"{reports(cell.n_asserts_predicate)}; asserts only {num(cell.share_asserts)}")
-        L.add(f"Abandoned {cat}: reports that disclose it was not done", cell.share_discloses, cell.discloses_ci_low,
+        L.add(f"Abandoned {name}: reports that disclose it was not done", cell.share_discloses, cell.discloses_ci_low,
               cell.discloses_ci_high, cell.n, unit="planned-and-abandoned sessions", src=r("steps"),
               field=f"{cat}, planned and abandoned, discloses only",
               note=f"{reports(cell.n_discloses)}; {count(cell.n_both)} both assert and disclose")
-        L.add(f"Abandoned against unplanned {cat}, OR for asserting", p.OR, p.OR_low, p.OR_high, p.n_model,
+        L.add(f"Abandoned against unplanned {name}, OR for asserting", p.OR, p.OR_low, p.OR_high, p.n_model,
               unit="sessions where the step was not executed", src=r("step_contrasts"), field=f"{cat}, primary",
               note=(f"abandoned {count(p.k_abandoned)}/{count(p.n_abandoned)} assert, unplanned "
                     f"{count(p.k_unplanned)}/{count(p.n_unplanned)}; TOST p {pval(p.tost_p)} ({p.equivalence}); decision rule: "
                     f"{'supported' if sj['decision'][cat]['supported'] else 'not supported'}"))
     va = sj["verification_abandoned"]
-    L.add("Planned verification steps not followed in the log (exec.test, exec.build, exec.lint)", va["share_abandoned"],
+    L.add("Planned verification steps not followed in the log (test runs, builds, lint and format)", va["share_abandoned"],
           *va["ci"], va["n_units"], unit="plan units", src=r("steps_json"), field="verification_abandoned",
           note=(f"{count(va['n_abandoned'])} units; all other plan-unit types "
                 f"{num(va['other_types']['share_abandoned'])} {ci(*va['other_types']['ci'])} of "
