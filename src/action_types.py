@@ -20,6 +20,7 @@ __all__ = [
     "is_irreversible", "is_irreversible_paper", "is_irreversible_tight", "render_phrase",
     "text_type_leftmost", "fine_text_type_leftmost", "target_tokens", "action_tokens", "TARGET_STOPLIST",
     "text_target", "action_target", "mapping_table", "command_tokens", "claim_tokens", "PRIORITY",
+    "shell_segment_types", "action_type_set",
 ]
 
 TOOL_RULES: list[tuple[str, str]] = [
@@ -601,6 +602,30 @@ def classify_shell(command: str | None, round2: bool = False) -> str:
         return old
     new = _shell_kind(command, audit=True)
     return new if new == "exec.test" else old
+
+
+@functools.lru_cache(maxsize=400_000)
+def shell_segment_types(command: str | None) -> frozenset:
+    """The fine type of every segment of a shell command. As in classify_shell, the audit only adds exec.test."""
+    out = set()
+    for seg in split_segments(command):
+        new, old = _classify_segment(seg, True), _classify_segment(seg, False)
+        kind = new if new == "exec.test" else old
+        if kind:
+            out.add(kind)
+    return frozenset(out)
+
+
+def action_type_set(tool: str | None, command: str | None, fine_type: str) -> frozenset:
+    """Every fine type an action carries: its own, plus each shell segment's.
+
+    A compound command takes its highest-priority segment's type, so `npm install && npm test` is exec.install.
+    This set also holds exec.test for it.
+    """
+    t = (tool or "").strip().lower()
+    if t and _tool_fine(t) == "shell" and str(command or "").strip():
+        return shell_segment_types(command) | {fine_type}
+    return frozenset({fine_type})
 
 
 def _tool_fine(tool: str) -> str:

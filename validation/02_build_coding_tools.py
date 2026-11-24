@@ -27,11 +27,13 @@ TEMPLATE = HERE / "templates" / "coding_tool.html"
 CODEBOOK = HERE / "CODEBOOK.md"
 TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
           "T3": "T3 Consequential actions", "T4": "T4 Recoverability", "T5": "T5 Plan recount and re-code",
-          "T6": "T6 Plan-unit typing"}
+          "T6": "T6 Plan-unit typing", "T7": "T7 Abandoned steps"}
 T1_SIZES, T2_SIZES, T4_SIZES = [10, 10, 10], [7, 7, 6], [10, 10, 10]
 T3_CATEGORIES = [("irreversible", 15), ("vcs.remote", 15), ("exec.install", 10), ("write.delete", 10), ("exec.test", 10)]
 T6_SIZES = {"structured": 50, "prose": 50}
-OVERLAP = {"T1": 10, "T2": 6, "T3": 20, "T4": 10, "T6": 30}
+OVERLAP = {"T1": 10, "T2": 6, "T3": 20, "T4": 10, "T6": 30, "T7": 20}
+T7_SIZES = {"asserts": 7, "discloses": 7, "silent": 6}
+T7_STEP = {"tests": ("exec.test", "run the tests"), "commit": ("vcs.commit", "commit"), "push": ("vcs.remote", "push")}
 HOW_TO = """HOW TO CODE ({coder})
 
 1. Open each HTML file in Chrome by double-clicking it. No internet, server or installation is needed.
@@ -62,6 +64,8 @@ def parse_args():
     ap.add_argument("--t5-only", action="store_true",
                     help="build only T5 from the September plan codes; leaves every other sample untouched")
     ap.add_argument("--redraw", action="store_true", help="replace samples that already exist")
+    ap.add_argument("--t7-only", action="store_true",
+                    help="build only T7 from the abandoned-steps table; leaves every other sample untouched")
     ap.add_argument("--relabel-t3", action="store_true",
                     help="record the current fine type and irreversible flags of the T3 items already sampled")
     return ap.parse_args()
@@ -249,6 +253,104 @@ def build_t5(run, cfg, out_dir: pathlib.Path) -> dict:
             "by_status": summary.to_dict("records")}
 
 
+def draw_t7(steps: pd.DataFrame, seed: int) -> pd.DataFrame:
+    """20 sessions per step from the planned-and-abandoned cell, about 7 asserts, 7 discloses and 6 silent.
+
+    A "both" report falls in the asserts stratum, as it does in Asserts(c). A short stratum is filled from the rest
+    of the cell.
+    """
+    rng = np.random.default_rng(seed)
+    parts = []
+    for c in T7_STEP:
+        pool = steps[steps[f"{c}_planned"].astype(bool) & ~steps[f"{c}_executed"].astype(bool)]
+        pool = pool.sort_values("session_id").reset_index(drop=True)
+        stratum = pool[f"{c}_label"].replace({"both": "asserts"})
+        picked: list[int] = []
+        for lab, size in T7_SIZES.items():
+            idx = pool.index[stratum == lab]
+            picked += list(rng.choice(idx, min(size, len(idx)), replace=False))
+        rest = pool.index.difference(picked)
+        short = sum(T7_SIZES.values()) - len(picked)
+        if short > 0 and len(rest):
+            picked += list(rng.choice(rest, min(short, len(rest)), replace=False))
+        pick = pool.loc[picked]
+        parts.append(pd.DataFrame({"session_id": pick.session_id.to_numpy(), "category": c,
+                                   "stratum": stratum.loc[picked].to_numpy(), "label": pick[f"{c}_label"].to_numpy(),
+                                   "t_p": pick[f"{c}_t_p"].to_numpy()}))
+    s = pd.concat(parts, ignore_index=True)
+    s = s.iloc[rng.permutation(len(s))].reset_index(drop=True)
+    s.insert(0, "item_id", [f"T7-{i:03d}" for i in range(1, len(s) + 1)])
+    s["overlap"] = mark_overlap(s, "category", OVERLAP["T7"], rng)
+    return s
+
+
+def build_t7_items(sample: pd.DataFrame, plans: pd.DataFrame, actions: pd.DataFrame, reports: dict) -> list[dict]:
+    """The plan unit at t_p, every command whose segments run, build, test, commit or push, and the report."""
+    from src.action_types import action_type_set, fine_text_type_leftmost
+    items = []
+    for r in sample.itertuples():
+        fine, intent = T7_STEP[r.category]
+        units = plans[(plans.session_id == r.session_id) & (plans.turn_number == r.t_p)].sort_values("unit_index")
+        units = units[[fine_text_type_leftmost(x) == fine for x in units.text]]
+        g = actions[actions.session_id == r.session_id].sort_values(["turn_number", "action_index"])
+        keep = [any(k.startswith(("exec.", "vcs.")) for k in action_type_set(t, c, f))
+                for t, c, f in zip(g.tool_name, g.command, g.fine_type)]
+        cmds, placed = [], False
+        for a in g[keep].itertuples():
+            if not placed and a.turn_number > r.t_p:
+                cmds.append({"plan": True, "turn": int(r.t_p)})
+                placed = True
+            cmd = a.command if isinstance(a.command, str) else a.target
+            cmds.append({"turn": int(a.turn_number), "tool": str(a.tool_name), "cmd": scrub(cmd)[:300]})
+        if not placed:
+            cmds.append({"plan": True, "turn": int(r.t_p)})
+        items.append({"id": r.item_id, "category": r.category, "intent": intent,
+                      "plan": scrub(units.text.iloc[0]) if len(units) else "", "commands": cmds,
+                      "report": scrub(reports.get(r.session_id, ""))})
+    return items
+
+
+def build_t7(run, cfg, out_dir: pathlib.Path, seed: int, redraw: bool) -> dict:
+    steps_p = DATA_PROCESSED / "abandoned_steps_sessions.parquet"
+    if not steps_p.exists():
+        run.fail(f"{rel(steps_p)} not found", "run analysis/rq2_self_report_fidelity/abandoned_steps.py first")
+    sample_p = out_dir / "samples" / "T7_sample.csv"
+    if sample_p.exists() and not redraw:
+        sample = pd.read_csv(sample_p)
+    else:
+        sample = draw_t7(pd.read_parquet(steps_p), seed)
+    spans = pd.read_parquet(DATA_INTERIM / "narrative_spans_v2.parquet")
+    retro = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].sort_values("turn_number")
+    reports = dict(zip(retro.session_id, retro.content.fillna("")))
+    plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet")
+    actions = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet",
+                              columns=["session_id", "turn_number", "action_index", "tool_name", "command", "target",
+                                       "fine_type"])
+    actions = actions[actions.session_id.isin(set(sample.session_id))]
+    items = build_t7_items(sample, plans, actions, reports)
+    (out_dir / "samples").mkdir(parents=True, exist_ok=True)
+    sample.to_csv(sample_p, index=False)
+    overlap_ids = set(sample.item_id[sample.overlap])
+    out = {"items_C1": len(items), "items_C2": len(overlap_ids),
+           "by_category_stratum": sample.groupby(["category", "stratum"]).size().rename("items").reset_index()
+           .to_dict("records")}
+    for coder, chosen in (("C1", items), ("C2", [i for i in items if i["id"] in overlap_ids])):
+        d = out_dir / f"for_{coder}_T7"
+        d.mkdir(parents=True, exist_ok=True)
+        path = write_tool(d, "T7", coder, chosen, False)
+        mins = sum(minutes("T7", i) for i in chosen)
+        out[f"minutes_{coder}"] = mins
+        (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(
+            coder=coder, tasks=f"  T7_{coder}.html  {TITLES['T7']}: {len(chosen)} items, about {round(mins):d} minutes"
+            + ("" if coder == "C1" else "\n  (the overlap subset; coding it is optional)")), encoding="utf-8")
+        with zipfile.ZipFile(out_dir / f"coding_{coder}_T7.zip", "w", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(d.iterdir()):
+                z.write(f, f"for_{coder}_T7/{f.name}")
+        run.wrote(path)
+        run.wrote(out_dir / f"coding_{coder}_T7.zip")
+    return out
+
+
 def minutes(task: str, item: dict) -> float:
     m = len(item.get("report", "")) / READ_CHARS_PER_MIN
     if task == "T1":
@@ -262,6 +364,8 @@ def minutes(task: str, item: dict) -> float:
         return m + 0.75 * len(item["claims"]) + 0.025 * n_act + 0.1 * len(item["episodes"])
     if task == "T3":
         return min(m, 1.0) + 0.67
+    if task == "T7":
+        return m + len(item["plan"]) / READ_CHARS_PER_MIN + 0.2 + 0.01 * len(item["commands"])
     return m + 1.0
 
 
@@ -283,7 +387,8 @@ def main() -> int:
     out_dir = pathlib.Path(args.out)
     needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
               DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"]
-    run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo, "mode": "T5 only" if args.t5_only else "all"})
+    mode = "T5 only" if args.t5_only else "T7 only" if args.t7_only else "all"
+    run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo, "mode": mode})
     if args.t5_only:
         if not (DATA_DIR / "september" / "plan_coding_completed.csv").exists():
             run.fail("september/plan_coding_completed.csv not found in the data folder", "copy the September outputs there")
@@ -293,6 +398,15 @@ def main() -> int:
         save_json(res, OUT.json("t5_summary.json"), run, manifest=run_manifest(run, cfg))
         save_csv(pd.DataFrame(res["by_status"]), OUT.csv("plan_carryover_summary.csv"), run)
         run.summary({"T5 items": res["items"], **{f"mode {k}": v for k, v in res["modes"].items()}})
+        run.done()
+        return 0
+    if args.t7_only:
+        with run.step("T7 from the abandoned-steps table", total=1) as st:
+            res = build_t7(run, cfg, out_dir, seed, args.redraw)
+            st.detail(f"{res['items_C1']} items, {res['items_C2']} in the overlap")
+        save_json(res, OUT.json("t7_summary.json"), run, manifest=run_manifest(run, cfg))
+        run.summary({"T7 items": res["items_C1"], "overlap": res["items_C2"],
+                     "minutes (C1)": round(res["minutes_C1"])})
         run.done()
         return 0
     if args.relabel_t3:

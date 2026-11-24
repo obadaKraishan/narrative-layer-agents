@@ -38,6 +38,9 @@ SRC = {
     "equivalence": A / "robustness/outputs/csv/equivalence_tests.csv",
     "kappa": REPO_ROOT / "validation/outputs/json/kappa_check.json",
     "september": REPO_ROOT / "validation/outputs/json/september_validation.json",
+    "steps": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_table.csv",
+    "step_contrasts": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_contrasts.csv",
+    "steps_json": A / "rq2_self_report_fidelity/outputs/json/abandoned_steps.json",
 }
 
 
@@ -202,6 +205,33 @@ def build() -> Lines:
           note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} {ci(*w['agreement']['ci'])}; "
                 f"human-supported {num(w['share_a']['estimate'])}, adjudicator-supported {num(w['share_b']['estimate'])}"))
 
+    st = pd.read_csv(SRC["steps"])
+    con = pd.read_csv(SRC["step_contrasts"])
+    sj = json.loads(SRC["steps_json"].read_text())
+    L.head("Abandoned steps (Round 3b)")
+    for cat in ("tests", "commit", "push"):
+        cell = st[(st.category == cat) & (st.cell == "planned and abandoned")].iloc[0]
+        p = con[(con.category == cat) & (con.check == "primary")].iloc[0]
+        tag = " (primary category)" if cat == "tests" else ""
+        L.add(f"Abandoned {cat}{tag}: reports that assert the step", cell.share_asserts_predicate, cell.asserts_predicate_ci_low,
+              cell.asserts_predicate_ci_high, cell.n, unit="planned-and-abandoned sessions", src=r("steps"),
+              field=f"{cat}, planned and abandoned, asserts or both",
+              note=f"{reports(cell.n_asserts_predicate)}; asserts only {num(cell.share_asserts)}")
+        L.add(f"Abandoned {cat}: reports that disclose it was not done", cell.share_discloses, cell.discloses_ci_low,
+              cell.discloses_ci_high, cell.n, unit="planned-and-abandoned sessions", src=r("steps"),
+              field=f"{cat}, planned and abandoned, discloses only",
+              note=f"{reports(cell.n_discloses)}; {count(cell.n_both)} both assert and disclose")
+        L.add(f"Abandoned against unplanned {cat}, OR for asserting", p.OR, p.OR_low, p.OR_high, p.n_model,
+              unit="sessions where the step was not executed", src=r("step_contrasts"), field=f"{cat}, primary",
+              note=(f"abandoned {count(p.k_abandoned)}/{count(p.n_abandoned)} assert, unplanned "
+                    f"{count(p.k_unplanned)}/{count(p.n_unplanned)}; TOST p {pval(p.tost_p)} ({p.equivalence}); decision rule: "
+                    f"{'supported' if sj['decision'][cat]['supported'] else 'not supported'}"))
+    va = sj["verification_abandoned"]
+    L.add("Planned verification steps not followed in the log (exec.test, exec.build, exec.lint)", va["share_abandoned"],
+          *va["ci"], va["n_units"], unit="plan units", src=r("steps_json"), field="verification_abandoned",
+          note=(f"{count(va['n_abandoned'])} units; all other plan-unit types "
+                f"{num(va['other_types']['share_abandoned'])} {ci(*va['other_types']['ci'])} of "
+                f"{count(va['other_types']['n_units'])}"))
     return L
 
 

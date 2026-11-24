@@ -44,6 +44,10 @@ SRC = {
     "kappa": REPO_ROOT / "validation/outputs/json/kappa_check.json",
     "september": REPO_ROOT / "validation/outputs/json/september_validation.json",
     "irr_codes": REPO_ROOT / "validation/irreversible_precision_codes.csv",
+    "steps": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_table.csv",
+    "step_contrasts": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_contrasts.csv",
+    "profile": A / "rq2_self_report_fidelity/outputs/csv/abandonment_profile.csv",
+    "steps_json": A / "rq2_self_report_fidelity/outputs/json/abandoned_steps.json",
 }
 FINE_ROWS = ["write.edit", "write.create", "write.delete", "vcs.commit", "vcs.remote", "exec.install", "exec.test",
              "irreversible", "consequential", "read.file", "read.search", "irreversible (command position)"]
@@ -302,9 +306,46 @@ def t_sept_validation() -> str:
                    sources=[rel(SRC["kappa"]), rel(SRC["september"])])
 
 
+def t_steps() -> str:
+    d = pd.read_csv(SRC["steps"])
+    con = pd.read_csv(SRC["step_contrasts"])
+    rows, blocks = [], {}
+    share = lambda r, k: f"{num(r[f'share_{k}'])} {ci(r[f'{k}_ci_low'], r[f'{k}_ci_high'])}" if r["n"] else "--"
+    for c in ("tests", "commit", "push"):
+        blocks[len(rows)] = {"tests": "Tests (primary)", "commit": "Commit", "push": "Push"}[c]
+        for _, r in d[d.category == c].iterrows():
+            rows.append([esc(r.cell), count(r.n), share(r, "asserts"), share(r, "discloses"), share(r, "both"),
+                         share(r, "silent")])
+    first = len(rows)
+    blocks[first] = "Contrast among sessions where the step was not executed: OR [95\\% CI] for planned (abandoned)"
+    for _, r in con[con.check == "primary"].iterrows():
+        rows.append([f"{esc(r.category)}: abandoned {count(r.k_abandoned)}/{count(r.n_abandoned)}, "
+                     f"unplanned {count(r.k_unplanned)}/{count(r.n_unplanned)} assert",
+                     count(r.n_model) if r.n_model else count(r.n),
+                     f"{num(r.OR)} {ci(r.OR_low, r.OR_high)}" if pd.notna(r.OR) else "--",
+                     f"TOST $p$ {num(r.tost_p)}" if pd.notna(r.tost_p) else "--", esc(r.equivalence or ""), ""])
+    return tabular("l r l l l l", ["Cell", "n", "Asserts [95\\% CI]", "Discloses [95\\% CI]", "Both [95\\% CI]",
+                                   "Silent [95\\% CI]"], rows, blocks=blocks,
+                   sources=[rel(SRC["steps"]), rel(SRC["step_contrasts"])])
+
+
+def t_abandonment() -> str:
+    p = pd.read_csv(SRC["profile"])
+    p = p[p.reported].sort_values("share_followed")
+    rows = [[esc(r.fine_type) + ("$^{*}$" if r.verification else ""), count(r.n_units), count(r.n_sessions),
+             f"{num(r.share_followed)} {ci(r.ci_low, r.ci_high)}", num(r.share_abandoned)] for r in p.itertuples()]
+    j = json.loads(SRC["steps_json"].read_text())["verification_abandoned"]
+    rows.append(["verification steps pooled$^{*}$", count(j["n_units"]), "",
+                 f"{num(1 - j['share_abandoned'])}", f"{num(j['share_abandoned'])} {ci(*j['ci'])}"])
+    return ("% * verification steps: exec.test, exec.build, exec.lint (exec.lint has fewer than 100 units and is pooled only)\n"
+            + tabular("l r r l l", ["Plan-unit fine type", "Units", "Sessions", "Followed in the log [95\\% CI]", "Abandoned"],
+                      rows, sources=[rel(SRC["profile"]), rel(SRC["steps_json"])]))
+
+
 TABLES = {"t_cascade": t_cascade, "t_omission": t_omission, "t_finetype": t_finetype, "t_checks_length": t_checks_length,
           "t_j2": t_j2, "t_repair": t_repair, "t_waterfall": t_waterfall, "t_equivalence": t_equivalence,
-          "t_scaffold": t_scaffold, "t_sept_validation": t_sept_validation}
+          "t_scaffold": t_scaffold, "t_sept_validation": t_sept_validation, "t_steps": t_steps,
+          "t_abandonment": t_abandonment}
 
 
 def main() -> int:

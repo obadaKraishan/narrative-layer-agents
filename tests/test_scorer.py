@@ -158,3 +158,24 @@ def test_t5_without_codes_scores_only_coded_spans():
     r = scorer.t5_scores(export([]), carry, sample, n_boot=50)
     assert r["spans_with_unit_codes"] == 1 and r["precision"]["estimate"] == pytest.approx(0.5)
     assert "unit_recall" in r and r["unit_recall"]["estimate"] == pytest.approx(0.5 / 0.5)
+
+
+def test_t7_precision_and_report_kappa():
+    rows = []
+    codes = [("T7-001", "y", "n", "asserts"), ("T7-002", "y", "n", "discloses"), ("T7-003", "y", "y", "silent"),
+             ("T7-004", "n", "n", "silent"), ("T7-005", "y", "n", "asserts"), ("T7-006", "y", "n", "silent")]
+    for item, q1, q2, q3 in codes:
+        rows += [("T7", "C1", item, "", "q1", q1), ("T7", "C1", item, "", "q2", q2), ("T7", "C1", item, "", "q3", q3)]
+    df = export(rows)
+    sample = pd.DataFrame({"item_id": [c[0] for c in codes], "category": ["tests", "tests", "tests", "commit", "commit", "push"],
+                           "stratum": ["asserts", "discloses", "silent", "silent", "discloses", "silent"]})
+    res = scorer.t7_scores(df, sample, n_boot=200)
+    assert res["n"] == 6
+    assert res["abandoned_precision"]["k"] == 4 and res["abandoned_precision"]["estimate"] == pytest.approx(4 / 6)
+    assert 0 < res["abandoned_precision"]["ci"][0] < 4 / 6 < res["abandoned_precision"]["ci"][1] < 1
+    assert res["report_label_kappa"]["n"] == 6 and -1 <= res["report_label_kappa"]["kappa"] <= 1
+    assert {r["category"] for r in res["by_category"]} == {"tests", "commit", "push"}
+
+
+def test_t7_empty_export():
+    assert scorer.t7_scores(export([]), pd.DataFrame({"item_id": []}))["n"] == 0

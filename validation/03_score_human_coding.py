@@ -19,7 +19,7 @@ from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, REPO_ROOT, rel  # noqa: E402
-from src.stats_utils import icc, kappa_from_labels, spearman        # noqa: E402
+from src.stats_utils import icc, kappa_from_labels, spearman, wilson_ci  # noqa: E402
 
 OUT = Outputs(__file__)
 RANK = {k: i for i, k in enumerate(PRIORITY)}
@@ -320,6 +320,40 @@ def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, c
     return out
 
 
+def t7_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1", n_boot: int = 5000,
+              seed: int = 20260910) -> dict:
+    """Precision of the planned-and-abandoned detection, and kappa for the report label.
+
+    An item is a correct detection when the coder says the plan stated the step (q1) and the log does not show it
+    after the plan statement (q2). The computed label puts "both" with asserts, as Asserts(c) does.
+    """
+    w = wide(df, "T7", coder) if len(df) else pd.DataFrame()
+    if not len(w):
+        return {"n": 0}
+    d = w.merge(sample, on="item_id")
+    d = d[d.q1.isin(["y", "n"]) & d.q2.isin(["y", "n"])]
+
+    def share(mask: pd.Series) -> dict:
+        k, n = int(mask.sum()), int(len(mask))
+        return {"estimate": k / n if n else None, "k": k, "n": n, "ci": list(wilson_ci(k, n))}
+
+    hit = (d.q1 == "y") & (d.q2 == "n")
+    out = {"n": len(d), "abandoned_precision": share(hit), "plan_stated": share(d.q1 == "y"),
+           "log_shows_it_after_plan": share(d.q2 == "y"), "by_category": []}
+    labs = ["asserts", "discloses", "silent"]
+    k_all = kappa_from_labels(d.stratum, d.q3, labels=labs, n_boot=n_boot, seed=seed) if d.q3.isin(labs).any() else None
+    if k_all:
+        out["report_label_kappa"] = {"kappa": k_all["kappa"], "ci": k_all["ci_bootstrap"], "n": int(d.q3.isin(labs).sum()),
+                                     "labels": labs, "confusion_rows_computed_cols_human": k_all["confusion"]}
+    for cat, g in d.groupby("category"):
+        row = {"category": cat, "abandoned_precision": share((g.q1 == "y") & (g.q2 == "n"))}
+        if g.q3.isin(labs).sum() > 1:
+            k = kappa_from_labels(g.stratum, g.q3, labels=labs, n_boot=n_boot, seed=seed)
+            row["report_label_kappa"] = {"kappa": k["kappa"], "ci": k["ci_bootstrap"], "n": int(g.q3.isin(labs).sum())}
+        out["by_category"].append(row)
+    return out
+
+
 def intercoder(df: pd.DataFrame) -> list[dict]:
     """Agreement on every overlapping field, kappa for codes and ICC for counts."""
     out = []
@@ -374,7 +408,7 @@ def main() -> int:
         j2 = pd.read_parquet(j2p) if j2p.exists() else None
         plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet") if (DATA_INTERIM / "plan_units_v2.parquet").exists() \
             else pd.DataFrame()
-        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T5", "T6")
+        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T5", "T6", "T7")
                    if (sm / f"{t}_sample.csv").exists()}
         carry_p = sm / "plan_carryover.csv"
         carryover = pd.read_csv(carry_p) if carry_p.exists() else None
@@ -386,6 +420,8 @@ def main() -> int:
                "T6": t6_scores(df, samples["T6"], plans) if "T6" in samples and len(plans) else {"n": 0},
                "T5": (t5_scores(df, carryover, samples["T5"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
                       if carryover is not None and "T5" in samples else {"n": 0}),
+               "T7": (t7_scores(df, samples["T7"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
+                      if "T7" in samples else {"n": 0}),
                "intercoder": intercoder(df)}
         st.detail(f"{len(res['intercoder'])} overlap statistics")
 

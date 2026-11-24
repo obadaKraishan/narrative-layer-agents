@@ -218,8 +218,50 @@ def fig_repair_slopes(out, run) -> None:
     write(fig, "fig_repair_slopes", out, d, facts, run)
 
 
+def fig_steps(out, run) -> None:
+    t = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_table.csv")
+    cells = [("planned and executed", "Planned, executed"), ("planned and abandoned", "Planned, abandoned"),
+             ("not planned and not executed", "Not planned, not executed")]
+    cats = [("tests", "Tests"), ("commit", "Commit"), ("push", "Push")]
+    parts = [("asserts", "Asserts (incl. both)", "0.15", ""), ("discloses", "Discloses", "0.6", "////"),
+             ("silent", "Silent", "0.9", "")]
+    rows = []
+    for c, _ in cats:
+        for cell, label in cells:
+            r = t[(t.category == c) & (t.cell == cell)].iloc[0]
+            rows.append({"category": c, "cell": cell, "label": label, "n": int(r.n),
+                         "asserts": r.share_asserts_predicate, "discloses": r.share_discloses, "silent": r.share_silent,
+                         "both": r.share_both})
+    d = pd.DataFrame(rows)
+    fig, axes = plt.subplots(len(cats), 1, figsize=(WIDTH, 3.6), sharex=True)
+    for ax, (c, name), letter in zip(axes, cats, "abc"):
+        g = d[d.category == c].reset_index(drop=True)
+        y = np.arange(len(g))
+        left = np.zeros(len(g))
+        for key, lab, col, hatch in parts:
+            vals = g[key].fillna(0).to_numpy()
+            ax.barh(y, vals, left=left, color=col, edgecolor="black", linewidth=0.5, hatch=hatch, height=0.62,
+                    label=lab if c == "tests" else None)
+            left += vals
+        ax.set_yticks(y, [f"{r.label} (n={r.n:,})" for r in g.itertuples()])
+        ax.invert_yaxis()
+        ax.set_xlim(0, 1)
+        ax.set_ylabel(name, rotation=0, ha="right", va="center", labelpad=8, fontweight="bold")
+    axes[-1].set_xlabel("Share of self-reports")
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center", ncol=3, frameon=False)
+    ab = d[d.cell == "planned and abandoned"].set_index("category")
+    facts = {"figure": "fig_steps", "x": "share of self-reports, 0 to 1", "y": "cell, one panel per step category",
+             "segments": "asserts (asserts or both), discloses only, silent; each bar sums to 1",
+             "values": d.to_dict("records"),
+             "pattern": "Among planned-and-abandoned steps, reports assert the step (including those that also "
+                        "disclose) for " + ", ".join(
+                 f"{c} {ab.loc[c, 'asserts']:.3f} (n={int(ab.loc[c, 'n']):,})" for c, _ in cats if c in ab.index) +
+                 " and disclose it for " + ", ".join(f"{c} {ab.loc[c, 'discloses']:.3f}" for c, _ in cats if c in ab.index) + "."}
+    write(fig, "fig_steps", out, d, facts, run)
+
+
 FIGURES = {"fig_omission": fig_omission, "fig_length": fig_length, "fig_divergence": fig_divergence,
-           "fig_repair_slopes": fig_repair_slopes}
+           "fig_repair_slopes": fig_repair_slopes, "fig_steps": fig_steps}
 
 
 def main() -> int:

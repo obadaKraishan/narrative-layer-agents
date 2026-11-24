@@ -202,3 +202,11 @@ def test_round2_typing_predates_the_audit(cmd):
 def test_round2_typing_keeps_the_old_test_patterns(cmd):
     assert classify_shell(cmd, round2=True) == classify_shell(cmd) == "exec.test"
 
+
+def test_segment_types_see_past_the_priority_rule():
+    from src.action_types import action_type_set, shell_segment_types
+    assert classify_shell("npm install && npm test") == "exec.install"
+    assert "exec.test" in shell_segment_types("npm install && npm test")
+    assert action_type_set("Bash", "git add -A && git commit -m x && git push", "vcs.remote") >= {"vcs.commit", "vcs.remote"}
+    assert action_type_set("Edit", None, "write.edit") == frozenset({"write.edit"})
+    assert "exec.lint" not in shell_segment_types("pnpm --filter web lint")
