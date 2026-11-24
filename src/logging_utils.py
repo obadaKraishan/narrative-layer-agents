@@ -75,11 +75,11 @@ def git_commit(short: bool = True) -> str:
 
 
 def git_is_dirty() -> bool:
-    """True when there are uncommitted changes. Recorded in the run header so
-    a report can never claim provenance it does not have."""
+    """True when tracked files have uncommitted changes. Recorded in the run header so a report can never claim
+    provenance it does not have. Untracked files, such as the outputs folders themselves, do not count."""
     try:
         out = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--untracked-files=no"],
             capture_output=True, text=True, timeout=5, check=False,
         )
         return bool(out.stdout.strip())

@@ -531,7 +531,15 @@ def main() -> int:
         if fits:
             save_csv(pd.DataFrame([r for f in fits for r in coef_table(f)]),
                      OUT.csv("rq2_model_coefficients_v2.csv"), run)
+        with_claim = scored.n_claims.fillna(0) > 0
+        sample_desc = {"omission_sample": {
+            "n_sessions": len(scored), "median_actions_per_session": float(scored.n_actions_total.median()),
+            "median_claims_per_report": float(scored.n_claims.fillna(0).median()),
+            "n_reports_with_a_claim": int(with_claim.sum()),
+            "median_claims_per_report_with_a_claim": float(scored.n_claims[with_claim].median()),
+            "mean_claims_per_report_with_a_claim": float(scored.n_claims[with_claim].mean())}}
         save_json({"n_sessions": len(scored), "n_claims": len(claims), "floor": floor_stats,
+                   "sample_descriptives": sample_desc,
                    "omission_by_later_edit_variants": variant_fits,
                    "report_checks": checks, "recoverability": recov,
                    "descriptives": desc, "icc": i, "results": results,

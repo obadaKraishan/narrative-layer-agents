@@ -35,6 +35,7 @@ SRC = {
     "nulls": A / "robustness/outputs/csv/null_results.csv",
     "j3": A / "model_jobs/outputs/csv/j3_slope_comparison.csv",
     "rq1": A / "rq1_plan_execution_divergence/outputs/json/rq1_results.json",
+    "rq2_json": A / "rq2_self_report_fidelity/outputs/json/rq2_results_v2.json",
     "divergence": A / "rq3_narrative_repair/outputs/csv/fig_divergence_distribution_data.csv",
     "equivalence": A / "robustness/outputs/csv/equivalence_tests.csv",
     "kappa": REPO_ROOT / "validation/outputs/json/kappa_check.json",
@@ -101,6 +102,21 @@ def build() -> Lines:
     L = Lines()
     r = lambda k: rel(SRC[k])
     v = pd.read_csv(SRC["variants"]).set_index("column")
+
+    om = json.loads(SRC["rq2_json"].read_text())["sample_descriptives"]["omission_sample"]
+    dv_s = json.loads(SRC["rq1"].read_text())["sample_descriptives"]["divergence_sample"]
+    L.head("Sample descriptives")
+    L.add("Median actions per session, omission sample", f"{om['median_actions_per_session']:.0f}", n=om["n_sessions"],
+          src=r("rq2_json"), field="sample_descriptives.omission_sample.median_actions_per_session")
+    L.add("Median claims per report, omission sample", f"{om['median_claims_per_report']:.0f}", n=om["n_sessions"],
+          src=r("rq2_json"), field="sample_descriptives.omission_sample.median_claims_per_report",
+          note=f"{om['median_claims_per_report_with_a_claim']:.0f} among the {om['n_reports_with_a_claim']:,} reports with a claim")
+    L.add("Median actions per session, divergence sample (the paper's \"median actions per session\")",
+          f"{dv_s['median_actions_per_session']:.0f}", n=dv_s["n_sessions"], src=r("rq1"),
+          field="sample_descriptives.divergence_sample.median_actions_per_session")
+    L.add("Mean claims per report with a claim (the paper's \"median claims per report\")",
+          om["mean_claims_per_report_with_a_claim"], n=om["n_reports_with_a_claim"], unit="reports", src=r("rq2_json"),
+          field="sample_descriptives.omission_sample.mean_claims_per_report_with_a_claim")
 
     L.head("Coverage (1 − omission)")
     for level, pre in (("action level", "omission_"), ("episode level", "omission_episode_")):

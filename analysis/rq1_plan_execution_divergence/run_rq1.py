@@ -225,7 +225,11 @@ def main() -> int:
         if fits:
             save_csv(pd.DataFrame([r for f in fits for r in coef_table(f)]),
                      OUT.csv("rq1_model_coefficients.csv"), run)
-        save_json({"n_sessions": len(scored), "outcome": args.outcome,
+        sample_desc = {"divergence_sample": {
+            "n_sessions": len(scored),
+            "median_actions_per_session": float(scored.n_actions_total.median()) if "n_actions_total" in scored else None,
+            "median_plan_units": float(scored.n_plan.median()) if "n_plan" in scored else None}}
+        save_json({"n_sessions": len(scored), "outcome": args.outcome, "sample_descriptives": sample_desc,
                    "binary_outcome": bool(binary), "descriptives": desc,
                    "icc": i, "results": results,
                    "models": [{"name": f.name, "aic": f.aic, "bic": f.bic,

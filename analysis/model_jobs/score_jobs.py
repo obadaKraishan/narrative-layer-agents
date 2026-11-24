@@ -341,6 +341,7 @@ def test_audit(cfg, run, seed: int, n: int = 40) -> int:
         missed = codes["class"].eq("missed test command")
         codes["exec_test_now"] = codes.session_id.isin(tested_now)
         res["coded"] = int(len(codes))
+        res["coded_by"] = "assistant-coded, not human validation"
         res["missed_test_commands"] = int(missed.sum())
         res["no_test_run_in_log"] = int((~missed).sum())
         res["extend_patterns"] = bool(missed.sum() > 4)
