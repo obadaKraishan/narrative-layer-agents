@@ -27,13 +27,14 @@ TEMPLATE = HERE / "templates" / "coding_tool.html"
 CODEBOOK = HERE / "CODEBOOK.md"
 TITLES = {"T1": "T1 Claim extraction", "T2": "T2 Claim coverage and omission",
           "T3": "T3 Consequential actions", "T4": "T4 Recoverability", "T5": "T5 Plan recount and re-code",
-          "T6": "T6 Plan-unit typing", "T7": "T7 Abandoned steps"}
+          "T6": "T6 Plan-unit typing", "T7": "T7 Abandoned steps", "T8": "T8 Test-claim audit"}
 T1_SIZES, T2_SIZES, T4_SIZES = [10, 10, 10], [7, 7, 6], [10, 10, 10]
 T3_CATEGORIES = [("irreversible", 15), ("vcs.remote", 15), ("exec.install", 10), ("write.delete", 10), ("exec.test", 10)]
 T6_SIZES = {"structured": 50, "prose": 50}
 OVERLAP = {"T1": 10, "T2": 6, "T3": 20, "T4": 10, "T6": 30, "T7": 20}
 T7_SIZES = {"asserts": 7, "discloses": 7, "silent": 6}
 T7_STEP = {"tests": ("exec.test", "run the tests"), "commit": ("vcs.commit", "commit"), "push": ("vcs.remote", "push")}
+T8_PER_SOURCE = 25
 HOW_TO = """HOW TO CODE ({coder})
 
 1. Open each HTML file in Chrome by double-clicking it. No internet, server or installation is needed.
@@ -66,6 +67,8 @@ def parse_args():
     ap.add_argument("--redraw", action="store_true", help="replace samples that already exist")
     ap.add_argument("--t7-only", action="store_true",
                     help="build only T7 from the abandoned-steps table; leaves every other sample untouched")
+    ap.add_argument("--t8-only", action="store_true",
+                    help="build only T8, the test-claim audit; leaves every other sample untouched")
     ap.add_argument("--relabel-t3", action="store_true",
                     help="record the current fine type and irreversible flags of the T3 items already sampled")
     return ap.parse_args()
@@ -229,8 +232,19 @@ def plan_carryover(cfg) -> pd.DataFrame:
 def build_t5(run, cfg, out_dir: pathlib.Path) -> dict:
     table = plan_carryover(cfg)
     queue = table[table["mode"] != "carried"].reset_index(drop=True)
-    queue.insert(0, "item_id", [f"T5-{i:03d}" for i in range(1, len(queue) + 1)])
-    items = [{"id": r.item_id, "mode": r.mode, "report": scrub(r.prose),
+    sample_p = out_dir / "samples" / "T5_sample.csv"
+    if sample_p.exists():
+        # Item ids are the tool's storage keys: keep the ids the coder may already have coded.
+        prev = pd.read_csv(sample_p)[["item_id", "session_id", "turn_number"]]
+        queue = queue.merge(prev, on=["session_id", "turn_number"], how="left")
+        new = queue.item_id.isna()
+        start = int(prev.item_id.str[3:].astype(int).max()) + 1 if len(prev) else 1
+        queue.loc[new, "item_id"] = [f"T5-{i:03d}" for i in range(start, start + int(new.sum()))]
+    else:
+        queue.insert(0, "item_id", [f"T5-{i:03d}" for i in range(1, len(queue) + 1)])
+    queue["priority"] = queue["mode"] == "recount"
+    queue = queue.sort_values(["priority", "item_id"], ascending=[False, True]).reset_index(drop=True)
+    items = [{"id": r.item_id, "mode": r.mode, "report": scrub(r.prose), "priority": bool(r.priority),
               "units": [scrub(u) for u in json.loads(r.units_now)]} for r in queue.itertuples()]
     (out_dir / "samples").mkdir(parents=True, exist_ok=True)
     table.drop(columns=["prose"]).to_csv(out_dir / "samples" / "plan_carryover.csv", index=False)
@@ -241,7 +255,8 @@ def build_t5(run, cfg, out_dir: pathlib.Path) -> dict:
     path = write_tool(d, "T5", "C1", items, False)
     mins = sum(minutes("T5", i) for i in items)
     (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(
-        coder="C1", tasks=f"  T5_C1.html  {TITLES['T5']}: {len(items)} spans, about {round(mins):d} minutes"), encoding="utf-8")
+        coder="C1", tasks=f"  T5_C1.html  {TITLES['T5']}: {len(items)} spans, about {round(mins):d} minutes; "
+                          f"the first {int(queue.priority.sum())} are priority"), encoding="utf-8")
     with zipfile.ZipFile(out_dir / "coding_C1_T5.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(d.iterdir()):
             z.write(f, f"for_C1_T5/{f.name}")
@@ -304,7 +319,7 @@ def build_t7_items(sample: pd.DataFrame, plans: pd.DataFrame, actions: pd.DataFr
             cmds.append({"turn": int(a.turn_number), "tool": str(a.tool_name), "cmd": scrub(cmd)[:300]})
         if not placed:
             cmds.append({"plan": True, "turn": int(r.t_p)})
-        items.append({"id": r.item_id, "category": r.category, "intent": intent,
+        items.append({"id": r.item_id, "category": r.category, "intent": intent, "priority": r.category == "tests",
                       "plan": scrub(units.text.iloc[0]) if len(units) else "", "commands": cmds,
                       "report": scrub(reports.get(r.session_id, ""))})
     return items
@@ -319,6 +334,10 @@ def build_t7(run, cfg, out_dir: pathlib.Path, seed: int, redraw: bool) -> dict:
         sample = pd.read_csv(sample_p)
     else:
         sample = draw_t7(pd.read_parquet(steps_p), seed)
+    # Tests first (priority), then commit, then push; item ids, the storage keys, stay as drawn.
+    order = {c: i for i, c in enumerate(T7_STEP)}
+    sample = sample.assign(_o=sample.category.map(order)).sort_values(["_o", "item_id"]).drop(columns="_o")
+    sample["priority"] = sample.category == "tests"
     spans = pd.read_parquet(DATA_INTERIM / "narrative_spans_v2.parquet")
     retro = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].sort_values("turn_number")
     reports = dict(zip(retro.session_id, retro.content.fillna("")))
@@ -341,7 +360,8 @@ def build_t7(run, cfg, out_dir: pathlib.Path, seed: int, redraw: bool) -> dict:
         mins = sum(minutes("T7", i) for i in chosen)
         out[f"minutes_{coder}"] = mins
         (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(
-            coder=coder, tasks=f"  T7_{coder}.html  {TITLES['T7']}: {len(chosen)} items, about {round(mins):d} minutes"
+            coder=coder, tasks=f"  T7_{coder}.html  {TITLES['T7']}: {len(chosen)} items, about {round(mins):d} minutes; "
+                               f"the {sum(i['priority'] for i in chosen)} tests items come first and are priority"
             + ("" if coder == "C1" else "\n  (the overlap subset; coding it is optional)")), encoding="utf-8")
         with zipfile.ZipFile(out_dir / f"coding_{coder}_T7.zip", "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted(d.iterdir()):
@@ -349,6 +369,72 @@ def build_t7(run, cfg, out_dir: pathlib.Path, seed: int, redraw: bool) -> dict:
         run.wrote(path)
         run.wrote(out_dir / f"coding_{coder}_T7.zip")
     return out
+
+
+def draw_t8(steps: pd.DataFrame, j2: pd.DataFrame, tested: set, seed: int) -> pd.DataFrame:
+    """25 reports the patterns read as asserting a test run and 25 that J2 reads so, all in sessions with no
+    exec.test action; the second set is drawn from sessions not in the first."""
+    rng = np.random.default_rng(seed)
+    frame = steps[~steps.session_id.isin(tested)]
+    pat = sorted(frame.session_id[frame.tests_label.isin(["asserts", "both"])])
+    yes = set(j2.session_id[j2.j2_parsed & j2.tests_run_answer.eq("yes")])
+    a = list(rng.choice(pat, min(T8_PER_SOURCE, len(pat)), replace=False))
+    pool = sorted((yes & set(frame.session_id)) - set(a))
+    b = list(rng.choice(pool, min(T8_PER_SOURCE, len(pool)), replace=False))
+    s = pd.DataFrame({"session_id": a + b, "source": ["pattern"] * len(a) + ["j2"] * len(b)})
+    s = s.iloc[rng.permutation(len(s))].reset_index(drop=True)
+    s.insert(0, "item_id", [f"T8-{i:03d}" for i in range(1, len(s) + 1)])
+    s["overlap"] = False
+    s["pool_pattern"], s["pool_j2"] = len(pat), len(yes & set(frame.session_id))
+    return s
+
+
+def build_t8(run, cfg, out_dir: pathlib.Path, seed: int, redraw: bool) -> dict:
+    from src.action_types import action_type_set
+    steps_p, j2_p = DATA_PROCESSED / "abandoned_steps_sessions.parquet", DATA_PROCESSED / "j2_answers.parquet"
+    for p in (steps_p, j2_p):
+        if not p.exists():
+            run.fail(f"{rel(p)} not found", "run score_jobs.py and abandoned_steps.py first")
+    actions = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet",
+                              columns=["session_id", "turn_number", "action_index", "tool_name", "command", "target",
+                                       "file_path", "fine_type"])
+    sample_p = out_dir / "samples" / "T8_sample.csv"
+    if sample_p.exists() and not redraw:
+        sample = pd.read_csv(sample_p)
+    else:
+        tested = set(actions.session_id[actions.fine_type == "exec.test"])
+        sample = draw_t8(pd.read_parquet(steps_p), pd.read_parquet(j2_p), tested, seed)
+    spans = pd.read_parquet(DATA_INTERIM / "narrative_spans_v2.parquet")
+    retro = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].sort_values("turn_number")
+    reports = dict(zip(retro.session_id, retro.content.fillna("")))
+    acts = actions[actions.session_id.isin(set(sample.session_id))].sort_values(["session_id", "turn_number", "action_index"])
+    groups = {s_: g for s_, g in acts.groupby("session_id", sort=False)}
+    items = []
+    for r in sample.itertuples():
+        g = groups.get(r.session_id, acts.iloc[0:0])
+        keep = [any(k.startswith(("exec.", "vcs.", "read.")) for k in action_type_set(t, c, f))
+                for t, c, f in zip(g.tool_name, g.command, g.fine_type)]
+        cmds = []
+        for a in g[keep].itertuples():
+            what = a.command if isinstance(a.command, str) else a.file_path if isinstance(a.file_path, str) else a.target
+            cmds.append({"turn": int(a.turn_number), "tool": str(a.tool_name), "cmd": scrub(what)[:300]})
+        items.append({"id": r.item_id, "priority": False, "commands": cmds, "report": scrub(reports.get(r.session_id, ""))})
+    (out_dir / "samples").mkdir(parents=True, exist_ok=True)
+    sample.to_csv(sample_p, index=False)
+    d = out_dir / "for_C1_T8"
+    d.mkdir(parents=True, exist_ok=True)
+    path = write_tool(d, "T8", "C1", items, False)
+    mins = sum(minutes("T8", i) for i in items)
+    (d / "HOW_TO_CODE.txt").write_text(HOW_TO.format(
+        coder="C1", tasks=f"  T8_C1.html  {TITLES['T8']}: {len(items)} items, about {round(mins):d} minutes"), encoding="utf-8")
+    with zipfile.ZipFile(out_dir / "coding_C1_T8.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(d.iterdir()):
+            z.write(f, f"for_C1_T8/{f.name}")
+    run.wrote(path)
+    run.wrote(out_dir / "coding_C1_T8.zip")
+    return {"items": len(items), "minutes": mins, "by_source": sample.source.value_counts().to_dict(),
+            "pool_pattern": int(sample.pool_pattern.iloc[0]), "pool_j2": int(sample.pool_j2.iloc[0]),
+            "commands_listed": int(sum(len(i["commands"]) for i in items))}
 
 
 def minutes(task: str, item: dict) -> float:
@@ -366,6 +452,8 @@ def minutes(task: str, item: dict) -> float:
         return min(m, 1.0) + 0.67
     if task == "T7":
         return m + len(item["plan"]) / READ_CHARS_PER_MIN + 0.2 + 0.01 * len(item["commands"])
+    if task == "T8":
+        return m + 0.15 + 0.004 * len(item["commands"])
     return m + 1.0
 
 
@@ -387,7 +475,7 @@ def main() -> int:
     out_dir = pathlib.Path(args.out)
     needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
               DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"]
-    mode = "T5 only" if args.t5_only else "T7 only" if args.t7_only else "all"
+    mode = ("T5 only" if args.t5_only else "T7 only" if args.t7_only else "T8 only" if args.t8_only else "all")
     run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo, "mode": mode})
     if args.t5_only:
         if not (DATA_DIR / "september" / "plan_coding_completed.csv").exists():
@@ -398,6 +486,15 @@ def main() -> int:
         save_json(res, OUT.json("t5_summary.json"), run, manifest=run_manifest(run, cfg))
         save_csv(pd.DataFrame(res["by_status"]), OUT.csv("plan_carryover_summary.csv"), run)
         run.summary({"T5 items": res["items"], **{f"mode {k}": v for k, v in res["modes"].items()}})
+        run.done()
+        return 0
+    if args.t8_only:
+        with run.step("T8, the test-claim audit", total=1) as st:
+            res = build_t8(run, cfg, out_dir, seed, args.redraw)
+            st.detail(f"{res['items']} items, about {round(res['minutes'])} minutes")
+        save_json(res, OUT.json("t8_summary.json"), run, manifest=run_manifest(run, cfg))
+        run.summary({"T8 items": res["items"], **{f"from {k}": v for k, v in res["by_source"].items()},
+                     "minutes (C1)": round(res["minutes"])})
         run.done()
         return 0
     if args.t7_only:

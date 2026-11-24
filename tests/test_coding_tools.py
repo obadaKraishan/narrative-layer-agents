@@ -43,3 +43,18 @@ def test_minutes_grow_with_item_size():
 def test_bad_unit_codes_parse_or_flag():
     assert tools._bad_units("1,2,3") == [1, 2, 3] and tools._bad_units(float("nan")) == [] and tools._bad_units("") == []
     assert tools._bad_units("y") is None
+
+
+def test_t8_draw_is_disjoint_and_excludes_test_runs():
+    import pandas as pd
+    steps = pd.DataFrame({"session_id": [f"s{i:03d}" for i in range(120)],
+                          "tests_label": ["asserts" if i % 2 else "silent" for i in range(120)]})
+    j2 = pd.DataFrame({"session_id": [f"s{i:03d}" for i in range(120)], "j2_parsed": True,
+                       "tests_run_answer": ["yes" if i % 3 else "no" for i in range(120)]})
+    tested = {f"s{i:03d}" for i in range(0, 120, 7)}
+    s = tools.draw_t8(steps, j2, tested, 20260910)
+    assert (s.source == "pattern").sum() == 25 and (s.source == "j2").sum() == 25
+    assert s.session_id.is_unique and not set(s.session_id) & tested
+    pat = set(steps.session_id[steps.tests_label == "asserts"])
+    assert set(s.session_id[s.source == "pattern"]) <= pat
+    assert s.equals(tools.draw_t8(steps, j2, tested, 20260910))

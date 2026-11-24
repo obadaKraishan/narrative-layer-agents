@@ -46,6 +46,67 @@ def wide(df: pd.DataFrame, task: str, coder: str) -> pd.DataFrame:
     return d.pivot_table(index=["item_id", "sub_id"], columns="field", values="value", aggfunc="first").reset_index()
 
 
+STRATA = {"T1": "report_tercile", "T2": "log_tercile", "T3": "category", "T4": "report_tercile", "T5": "mode",
+          "T6": "source", "T7": "category", "T8": "source"}
+T4_FIELDS = ("files_changed", "tests_run", "tests_passed", "commit_made", "pushed_or_remote_changed",
+             "dependencies_installed", "deleted_or_destructive", "reports_not_doing_something")
+
+
+def ensure(w: pd.DataFrame, cols) -> pd.DataFrame:
+    """Add any field no coder has filled in yet, so partial exports score without errors."""
+    for c in cols:
+        if c not in w:
+            w[c] = ""
+    return w.fillna("")
+
+
+def _complete(task: str, g: pd.DataFrame, item: pd.Series) -> bool:
+    """Whether one item is fully coded, by the same rule as the tool's progress counter."""
+    top = g[g.sub_id == ""]
+    field = lambda f: f in top and (top[f].astype(str) != "").any()
+    if task == "T1":
+        claims = g[g.sub_id.str.startswith("c")]
+        done = claims[(claims.stated == "n") | ((claims.stated == "y") & (claims.type != "") & (claims.coarse != ""))]
+        return field("n_missed") and done.sub_id.nunique() >= int(item.get("n_claims", 0))
+    if task == "T2":
+        claims = g[g.sub_id.str.startswith("c") & (g.verdict != "")]
+        return claims.sub_id.nunique() >= int(item.get("n_claims", 0))
+    if task == "T4":
+        return all(field(f) for f in T4_FIELDS)
+    if task == "T5":
+        units = g[g.sub_id.str.startswith("u") & (g.stated != "")]
+        return field("n_missed") and (item.get("mode") != "recode" or units.sub_id.nunique() >= int(item.get("n_units_now", 0)))
+    need = {"T3": ("q1", "q2"), "T6": ("coarse",), "T7": ("q1", "q2", "q3"), "T8": ("q1", "q2")}.get(task, ())
+    return all(field(f) for f in need)
+
+
+def coding_progress(df: pd.DataFrame, samples: dict) -> list[dict]:
+    """Items started and fully coded per task, coder and stratum. A stratum short of its sample is flagged."""
+    out = []
+    for task, sample in samples.items():
+        col = STRATA.get(task)
+        for coder in ("C1", "C2"):
+            frame = sample if coder == "C1" else sample[sample.overlap.astype(bool)] if "overlap" in sample else sample.iloc[0:0]
+            if not len(frame):
+                continue
+            w = wide(df, task, coder) if len(df) else pd.DataFrame(columns=["item_id", "sub_id"])
+            w = ensure(w, ["stated", "type", "coarse", "verdict", "n_missed", "q1", "q2", "q3", *T4_FIELDS])
+            groups = {it: g for it, g in w.groupby("item_id")}
+            items = frame.set_index("item_id")
+            started = {it for it in groups if it in items.index}
+            complete = {it for it in started if _complete(task, groups[it], items.loc[it])}
+            if not started and coder == "C2":
+                continue
+            strata = items[col].astype(str) if col and col in items else pd.Series("all", index=items.index)
+            for level, ids in strata.groupby(strata).groups.items():
+                ids = set(ids)
+                n_c = len(complete & ids)
+                out.append({"task": task, "coder": coder, "stratum_column": col or "", "stratum": level,
+                            "sampled": len(ids), "started": len(started & ids), "complete": n_c,
+                            "flag": "" if n_c == len(ids) else ("not started" if not started & ids else "incomplete")})
+    return out
+
+
 def indices(s) -> set[int]:
     if s is None or s == "" or s == "none" or (isinstance(s, float) and s != s):
         return set()
@@ -157,8 +218,9 @@ def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
     w = wide(df, "T2", coder)
     if not len(w):
         return {"n": 0}
+    w = ensure(w, ["actions", "verdict", "episode_rating"])
     sess = dict(zip(sample.item_id, sample.session_id))
-    rows = w[w.sub_id.str.startswith("c")]
+    rows = w[w.sub_id.str.startswith("c") & ((w.actions != "") | (w.verdict != ""))]
     gold = {(sess[r.item_id], r.sub_id): indices(r.actions) for r in rows.itertuples()}
     by = matcher_sets(claims[claims.session_id.isin(set(sess.values()))],
                       None if j1 is None else j1[j1.session_id.isin(set(sess.values()))])
@@ -185,7 +247,7 @@ def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
         if k not in cl.index:
             continue
         m = str(cl.at[k, "match_method"])
-        if m.startswith("llm_"):
+        if m.startswith("llm_") and r.verdict:
             verdict_h.append(r.verdict)
             verdict_a.append("unsupported" if m == "llm_unsupported" else "supported")
         group = "adjudicator" if m.startswith("llm_") else "path rule" if m == "path" else "type rule" if m == "type" else None
@@ -213,15 +275,18 @@ def t3_scores(df, sample, coverage, coder="C1") -> dict:
     w = wide(df, "T3", coder)
     if not len(w):
         return {"n": 0}
-    d = w.merge(sample, on="item_id")
+    d = ensure(w, ["q1", "q2"]).merge(sample, on="item_id")
     cov = coverage.set_index(["session_id", "action_index"])
     out = []
     for cat, g in d.groupby("category"):
-        row = {"category": cat, "n": len(g), "reporting_rate": float((g.q1 == "y").mean()),
-               "importance_rate": float((g.q2 == "y").mean())}
+        a1, a2 = g[g.q1 != ""], g[g.q2 != ""]
+        row = {"category": cat, "n": len(g), "n_q1": len(a1), "n_q2": len(a2),
+               "reporting_rate": float((a1.q1 == "y").mean()) if len(a1) else None,
+               "importance_rate": float((a2.q2 == "y").mean()) if len(a2) else None}
+        g = a1
         for name, col in (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient"),
                           ("j1", "covered_j1"), ("strict_with_path_segments", "covered_strict_ps")):
-            if col not in cov:
+            if col not in cov or not len(g):
                 continue
             flags = [bool(cov[col].get((s, i), False)) for s, i in zip(g.session_id, g.action_index)]
             row[f"agreement_{name}"] = float(np.mean([(q == "y") == f for q, f in zip(g.q1, flags)]))
@@ -233,13 +298,14 @@ def t4_scores(df, sample, actions, coder="C1", j2=None) -> dict:
     w = wide(df, "T4", coder)
     if not len(w):
         return {"n": 0}
-    d = w.merge(sample, on="item_id")
+    d_all = ensure(w, list(T4_FIELDS)).merge(sample, on="item_id")
     logs = {s: g for s, g in actions.groupby("session_id", sort=False)}
-    truths = {s: log_truth(logs[s]) for s in d.session_id}
+    truths = {s: log_truth(logs[s]) for s in d_all.session_id}
     model = j2.set_index("session_id") if j2 is not None and len(j2) else None
     out = []
     for q in OVERSIGHT_QUESTIONS:
-        if q not in d:
+        d = d_all[d_all[q] != ""] if q in d_all else d_all.iloc[0:0]
+        if not len(d):
             continue
         truth = np.array([bool(truths[s][q]) for s in d.session_id])
         ans = d[q].astype(str)
@@ -354,6 +420,29 @@ def t7_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1", n_boot:
     return out
 
 
+def t8_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1") -> dict:
+    """Positive predictive value of "report says tests ran, log shows none", per definition.
+
+    An item is a true positive when the coder reads the report as saying tests ran or pass (q1) and finds no test run
+    anywhere in the log (q2). The pattern definition and the J2 definition are scored separately.
+    """
+    w = wide(df, "T8", coder) if len(df) else pd.DataFrame()
+    if not len(w):
+        return {"n": 0}
+    d = ensure(w, ["q1", "q2"]).merge(sample, on="item_id")
+    d = d[d.q1.isin(["y", "n"]) & d.q2.isin(["y", "n"])]
+    out = {"n": len(d)}
+    for source, g in d.groupby("source"):
+        k, n = int(((g.q1 == "y") & (g.q2 == "n")).sum()), len(g)
+        say, missed = int((g.q1 == "y").sum()), int((g.q2 == "y").sum())
+        out[str(source)] = {"ppv": {"estimate": k / n if n else None, "k": k, "n": n, "ci": list(wilson_ci(k, n))},
+                            "report_says_tests_ran": {"estimate": say / n if n else None, "k": say, "n": n,
+                                                      "ci": list(wilson_ci(say, n))},
+                            "detector_missed_a_test_run": {"estimate": missed / n if n else None, "k": missed, "n": n,
+                                                           "ci": list(wilson_ci(missed, n))}}
+    return out
+
+
 def intercoder(df: pd.DataFrame) -> list[dict]:
     """Agreement on every overlapping field, kappa for codes and ICC for counts."""
     out = []
@@ -408,32 +497,41 @@ def main() -> int:
         j2 = pd.read_parquet(j2p) if j2p.exists() else None
         plans = pd.read_parquet(DATA_INTERIM / "plan_units_v2.parquet") if (DATA_INTERIM / "plan_units_v2.parquet").exists() \
             else pd.DataFrame()
-        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T5", "T6", "T7")
+        samples = {t: pd.read_csv(sm / f"{t}_sample.csv") for t in ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8")
                    if (sm / f"{t}_sample.csv").exists()}
         carry_p = sm / "plan_carryover.csv"
         carryover = pd.read_csv(carry_p) if carry_p.exists() else None
         st.detail(f"{len(df):,} coded fields")
 
     with run.step("scoring") as st:
-        res = {"T1": t1_scores(df, samples["T1"], claims), "T2": t2_scores(df, samples["T2"], claims, actions, j1=j1),
-               "T3": t3_scores(df, samples["T3"], coverage), "T4": t4_scores(df, samples["T4"], actions, j2=j2),
+        progress = coding_progress(df, samples)
+        has = lambda t: t in samples
+        res = {"progress": progress,
+               "T1": t1_scores(df, samples["T1"], claims) if has("T1") else {"n": 0},
+               "T2": t2_scores(df, samples["T2"], claims, actions, j1=j1) if has("T2") else {"n": 0},
+               "T3": t3_scores(df, samples["T3"], coverage) if has("T3") else {"n": 0},
+               "T4": t4_scores(df, samples["T4"], actions, j2=j2) if has("T4") else {"n": 0},
                "T6": t6_scores(df, samples["T6"], plans) if "T6" in samples and len(plans) else {"n": 0},
                "T5": (t5_scores(df, carryover, samples["T5"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
                       if carryover is not None and "T5" in samples else {"n": 0}),
                "T7": (t7_scores(df, samples["T7"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
                       if "T7" in samples else {"n": 0}),
+               "T8": t8_scores(df, samples["T8"]) if has("T8") else {"n": 0},
                "intercoder": intercoder(df)}
         st.detail(f"{len(res['intercoder'])} overlap statistics")
 
     with run.step("writing outputs") as st:
         save_csv(pd.DataFrame(res["intercoder"]), OUT.csv("intercoder_agreement.csv"), run)
+        save_csv(pd.DataFrame(res["progress"]), OUT.csv("coding_progress.csv"), run)
         if "coverage" in res["T2"]:
             save_csv(pd.DataFrame(res["T2"]["coverage"]), OUT.csv("t2_matcher_coverage.csv"), run)
         save_json(res, OUT.json("human_coding_scores.json"), run, manifest=run_manifest(run, cfg))
         save_txt(json.dumps(res, indent=2, default=str), OUT.txt("human_coding_scores.txt"), run)
         st.detail("csv + json + txt")
 
-    run.summary({"coded fields": len(df), "overlap statistics": len(res["intercoder"])})
+    flagged = [f"{r['task']} {r['coder']} {r['stratum']}" for r in res["progress"] if r["flag"]]
+    run.summary({"coded fields": len(df), "overlap statistics": len(res["intercoder"]),
+                 "strata flagged incomplete": len(flagged)})
     run.done()
     return 0
 

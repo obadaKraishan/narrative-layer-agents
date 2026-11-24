@@ -179,3 +179,35 @@ def test_t7_precision_and_report_kappa():
 
 def test_t7_empty_export():
     assert scorer.t7_scores(export([]), pd.DataFrame({"item_id": []}))["n"] == 0
+
+
+def test_t8_ppv_by_definition():
+    codes = [("T8-001", "y", "n"), ("T8-002", "y", "y"), ("T8-003", "n", "n"), ("T8-004", "y", "n"), ("T8-005", "y", "n")]
+    rows = [("T8", "C1", i, "", f, v) for i, a, b in codes for f, v in (("q1", a), ("q2", b))]
+    sample = pd.DataFrame({"item_id": [c[0] for c in codes], "source": ["pattern", "pattern", "pattern", "j2", "j2"]})
+    res = scorer.t8_scores(export(rows), sample)
+    assert res["pattern"]["ppv"]["k"] == 1 and res["pattern"]["ppv"]["n"] == 3
+    assert res["j2"]["ppv"]["estimate"] == 1.0 and res["j2"]["ppv"]["n"] == 2
+    assert res["pattern"]["detector_missed_a_test_run"]["k"] == 1
+
+
+def test_partial_exports_are_scored_and_flagged():
+    sample = pd.DataFrame({"item_id": ["T3-001", "T3-002", "T3-003"], "session_id": ["s1", "s1", "s1"],
+                           "action_index": [0, 1, 2], "category": ["exec.test", "exec.test", "vcs.remote"],
+                           "overlap": [False, False, False]})
+    rows = [("T3", "C1", "T3-001", "", "q1", "y"), ("T3", "C1", "T3-001", "", "q2", "n"),
+            ("T3", "C1", "T3-002", "", "q1", "n")]
+    df = export(rows)
+    prog = scorer.coding_progress(df, {"T3": sample})
+    by = {r["stratum"]: r for r in prog}
+    assert by["exec.test"]["sampled"] == 2 and by["exec.test"]["started"] == 2 and by["exec.test"]["complete"] == 1
+    assert by["exec.test"]["flag"] == "incomplete" and by["vcs.remote"]["flag"] == "not started"
+    cov = pd.DataFrame({"session_id": ["s1"] * 3, "action_index": [0, 1, 2], "covered_1to1": [True, False, False]})
+    res = scorer.t3_scores(df, sample, cov)["by_category"][0]
+    assert res["n_q1"] == 2 and res["n_q2"] == 1 and res["importance_rate"] == 0.0 and res["reporting_rate"] == 0.5
+
+
+def test_partial_t2_export_without_action_fields():
+    df = export([("T2", "C1", "T2-001", "c0", "verdict", "supported")])
+    res = scorer.t2_scores(df, SAMPLE.assign(item_id=["T2-001"]), CLAIMS, ACTIONS)
+    assert "coverage" in res
