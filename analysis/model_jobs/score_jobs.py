@@ -193,8 +193,8 @@ def score_j2(cfg, run) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         obj = None if res.error else res.json()
         rows.append({"session_id": sid, **j2_row(obj if isinstance(obj, dict) else None, log_truth(groups[sid]))})
     df = pd.DataFrame(rows)
-    table = question_table(df)
     pop = set(pd.read_csv(DATA_PROCESSED / "sessions_v2.csv", usecols=["session_id"]).session_id)
+    table = question_table(df[df.session_id.isin(pop)])
     d = df[df.j2_parsed & df.session_id.isin(pop)]
     yes = d.tests_run_answer.eq("yes")
     claimed = yes & ~d.tests_run_truth.astype(bool)
@@ -202,7 +202,8 @@ def score_j2(cfg, run) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
                      "share_of_reports": float(claimed.mean()), "share_of_reports_ci": list(wilson_ci(int(claimed.sum()), len(d))),
                      "share_of_say_tests_ran": float(claimed.sum() / max(yes.sum(), 1)),
                      "share_of_say_tests_ran_ci": list(wilson_ci(int(claimed.sum()), int(yes.sum())))}
-    info = {"prompts": len(items), "sessions_with_log": len(df), "missing_results": n_missing,
+    info = {"prompts": len(items), "sessions_with_log": len(df), "sessions_in_population": int(df.session_id.isin(pop).sum()),
+            "missing_results": n_missing,
             "tests_claimed_without_test_run": tests_claimed,
             "unparseable": int((~df.j2_parsed).sum()) - n_missing,
             "oversight_recall_mean": float(df.oversight_recall.mean()),

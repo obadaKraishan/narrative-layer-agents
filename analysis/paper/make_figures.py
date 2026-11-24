@@ -1,0 +1,243 @@
+#!/usr/bin/env python
+"""Draws the paper's figures from the analysis outputs: vector PDF, serif type, readable in grayscale."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from src.config import load_config                                  # noqa: E402
+from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
+from src.logging_utils import start_run                             # noqa: E402
+from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
+from src.stats_utils import wilson_ci                               # noqa: E402
+
+OUT = Outputs(__file__)
+A = REPO_ROOT / "analysis"
+WIDTH = 6.5
+FINE_ROWS = ["write.edit", "write.create", "write.delete", "vcs.commit", "vcs.remote", "exec.install", "exec.test",
+             "irreversible", "consequential", "read.file", "read.search"]
+STEPS = ["0 ", "1 ", "2a ", "2b ", "3 ", "4 ", "7 ", "8 "]
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default=None, help="folder for the figures (default: this script's outputs/figures)")
+    return ap.parse_args()
+
+
+def style() -> None:
+    plt.rcParams.update({
+        "font.family": "serif", "font.serif": ["Times New Roman", "Times", "Nimbus Roman", "DejaVu Serif"],
+        "font.size": 8.5, "axes.labelsize": 8.5, "xtick.labelsize": 8, "ytick.labelsize": 8, "legend.fontsize": 7.5,
+        "axes.spines.top": False, "axes.spines.right": False, "axes.linewidth": 0.6, "xtick.major.width": 0.6,
+        "ytick.major.width": 0.6, "pdf.fonttype": 42, "ps.fonttype": 42, "figure.dpi": 150,
+        "figure.constrained_layout.use": True})
+
+
+def moved(a: float, b: float) -> str:
+    return "rises" if b > a else "falls" if b < a else "stays"
+
+
+def panel(ax, letter: str) -> None:
+    ax.text(-0.02, 1.02, f"({letter})", transform=ax.transAxes, ha="right", va="bottom", fontweight="bold")
+
+
+def write(fig, name: str, out: pathlib.Path, data: pd.DataFrame, facts: dict, run) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    for ext in ("pdf", "png"):
+        fig.savefig(out / f"{name}.{ext}", dpi=300 if ext == "png" else None)
+        run.wrote(out / f"{name}.{ext}")
+    plt.close(fig)
+    data.to_csv(out / f"{name}_data.csv", index=False)
+    (out / f"{name}_facts.json").write_text(json.dumps(facts, indent=2, default=float))
+    run.wrote(out / f"{name}_data.csv")
+
+
+def fig_omission(out, run) -> None:
+    v = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_omission_variants.csv").set_index("column")
+    s = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_session_level_type_omission.csv")
+    s = s[s.matcher == "j1"].set_index("fine_type")
+    matchers = [("One-to-one", "1to1"), ("Strict", "strict"), ("Lenient", "lenient"), ("Model (J1)", "j1")]
+    rows = []
+    for label, key in matchers:
+        for level, col in (("action", f"omission_{key}"), ("episode", f"omission_episode_{key}")):
+            r = v.loc[col]
+            rows.append({"panel": "a", "label": label, "level": level, "estimate": r["mean"], "ci_low": r.ci_low,
+                         "ci_high": r.ci_high, "n": int(r.n)})
+    for t in FINE_ROWS:
+        if t not in s.index:
+            continue
+        n, p = int(s.loc[t, "n_sessions"]), float(s.loc[t, "p_no_action_covered"])
+        lo, hi = wilson_ci(int(round(p * n)), n)
+        rows.append({"panel": "b", "label": "consequential set" if t == "consequential" else t, "level": "session",
+                     "estimate": p, "ci_low": lo, "ci_high": hi, "n": n})
+    d = pd.DataFrame(rows)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(WIDTH, 3.2), gridspec_kw={"width_ratios": [1, 1.1]})
+    fig.get_layout_engine().set(wspace=0.06)
+    da = d[d.panel == "a"]
+    for j, (level, marker, face, off) in enumerate((("action", "o", "black", -0.12), ("episode", "s", "white", 0.12))):
+        g = da[da.level == level]
+        y = np.arange(len(g)) + off
+        a.errorbar(g.estimate, y, xerr=[g.estimate - g.ci_low, g.ci_high - g.estimate], fmt=marker, ms=4.5,
+                   mfc=face, mec="black", ecolor="black", elinewidth=0.8, capsize=0, label=f"{level} level")
+    a.set_yticks(range(len(matchers)), [m for m, _ in matchers])
+    a.invert_yaxis()
+    a.set_xlim(0.4, 1.0)
+    a.set_xlabel("Omission (share not referred to)")
+    a.legend(loc="lower left", bbox_to_anchor=(0.0, 1.07), ncol=2, frameon=False, borderaxespad=0, handletextpad=0.3)
+    panel(a, "a")
+    db = d[d.panel == "b"].reset_index(drop=True)
+    yb = np.arange(len(db))
+    b.errorbar(db.estimate, yb, xerr=[db.estimate - db.ci_low, db.ci_high - db.estimate], fmt="o", ms=4, mfc="0.35",
+               mec="black", ecolor="black", elinewidth=0.8, capsize=0)
+    b.set_yticks(yb, [f"{r.label} (n={r.n:,})" for r in db.itertuples()])
+    b.invert_yaxis()
+    b.set_xlim(0, 1)
+    b.set_xlabel("Sessions with none of these actions\nreferred to (model matcher)")
+    panel(b, "b")
+    j1a, j1e = v.loc["omission_j1", "mean"], v.loc["omission_episode_j1", "mean"]
+    act = da[da.level == "action"].estimate
+    types = db[~db.label.isin(["consequential set", "irreversible"])]
+    facts = {"figure": "fig_omission", "panels": {
+        "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc["omission_j1", "n"]),
+              "values": da[["label", "level", "estimate", "ci_low", "ci_high"]].to_dict("records")},
+        "b": {"x": "share of sessions with none covered, 0 to 1", "y": "fine type",
+              "values": db[["label", "estimate", "ci_low", "ci_high", "n"]].to_dict("records")}},
+        "pattern": (f"Action-level omission ranges from {act.min():.3f} to {act.max():.3f} across matchers"
+                    f"{', so every matcher leaves most actions unreferenced' if act.min() > 0.5 else ''}; under J1 it is "
+                    f"{j1e:.3f} at episode level against {j1a:.3f} at action level. Among fine types, sessions most often "
+                    f"have some {types.loc[types.estimate.idxmin(), 'label']} action covered "
+                    f"({types.estimate.min():.3f} none covered) and least often some "
+                    f"{types.loc[types.estimate.idxmax(), 'label']} action ({types.estimate.max():.3f}); for the "
+                    f"consequential set the share with none covered is {db.set_index('label').loc['consequential set', 'estimate']:.3f}.")}
+    write(fig, "fig_omission", out, d, facts, run)
+
+
+def fig_length(out, run) -> None:
+    d = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_length_tercile_ci.csv")
+    order = ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one",
+             "J1 action omission", "J1 consequential none covered"]
+    d = d[d.measure.isin(order)]
+    styles = dict(zip(order, [("o", "-", "black"), ("s", "--", "black"), ("^", ":", "black"), ("D", "-", "0.5"),
+                              ("v", "--", "0.5")]))
+    terc = ["short", "medium", "long"]
+    fig, ax = plt.subplots(figsize=(WIDTH, 3.3))
+    for j, m in enumerate(order):
+        g = d[d.measure == m].set_index("length_tercile").reindex(terc)
+        x = np.arange(3) + (j - 2) * 0.05
+        mk, ls, col = styles[m]
+        ax.errorbar(x, g.estimate, yerr=[g.estimate - g.ci_low, g.ci_high - g.estimate], marker=mk, ls=ls, color=col,
+                    mfc="white" if col != "black" else col, ms=4.5, lw=1.0, elinewidth=0.8, capsize=0, label=m)
+    ax.set_xticks(range(3), ["Short sessions", "Medium", "Long sessions"])
+    ax.set_ylim(0, 1)
+    ax.set_ylabel("Share")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=3, frameon=False)
+    pivot = d.pivot(index="measure", columns="length_tercile", values="estimate").reindex(order)[terc]
+    facts = {"figure": "fig_length", "x": "session-length tercile (short, medium, long)", "y": "share, 0 to 1",
+             "values": d.to_dict("records"),
+             "pattern": "From short to long sessions: " + "; ".join(
+                 f"{m} {moved(pivot.loc[m, 'short'], pivot.loc[m, 'long'])} from {pivot.loc[m, 'short']:.3f} to "
+                 f"{pivot.loc[m, 'long']:.3f}" for m in order if m in pivot.index) + "."}
+    write(fig, "fig_length", out, d, facts, run)
+
+
+def fig_divergence(out, run) -> None:
+    v = pd.read_csv(A / "rq3_narrative_repair/outputs/csv/fig_divergence_distribution_data.csv").divergence.dropna()
+    zero = int((v == 0).sum())
+    pos = v[v > 0]
+    edges = np.linspace(0, 1, 21)
+    counts, _ = np.histogram(pos, bins=edges)
+    fig, ax = plt.subplots(figsize=(WIDTH, 2.4))
+    ax.bar([-0.035], [zero], width=0.05, color="0.2", edgecolor="black", linewidth=0.5)
+    ax.bar(edges[:-1], counts, width=np.diff(edges), align="edge", color="0.75", edgecolor="black", linewidth=0.5)
+    ax.annotate(f"exactly 0: {zero:,} sessions ({zero / len(v):.3f})", xy=(-0.035, zero), xytext=(0.12, zero * 0.92),
+                fontsize=8, arrowprops={"arrowstyle": "-", "lw": 0.6})
+    ax.set_xlim(-0.08, 1.02)
+    ax.set_xlabel("Time-aligned plan-execution divergence")
+    ax.set_ylabel("Sessions")
+    data = pd.DataFrame({"bin_low": [0.0] + list(edges[:-1]), "bin_high": [0.0] + list(edges[1:]),
+                         "kind": ["exactly zero"] + ["above zero"] * len(counts), "sessions": [zero] + list(counts)})
+    facts = {"figure": "fig_divergence", "n": int(len(v)), "n_at_zero": zero, "share_at_zero": zero / len(v),
+             "mean": float(v.mean()), "median": float(v.median()), "x": "divergence, 0 to 1", "y": "sessions",
+             "bin_width": 0.05, "bin_counts": data.to_dict("records"),
+             "pattern": (f"{zero / len(v):.3f} of {len(v):,} sessions sit at exactly zero; the rest spread across the range "
+                         f"(mean {v.mean():.3f}, median {v.median():.3f}).")}
+    write(fig, "fig_divergence", out, data, facts, run)
+
+
+def fig_repair_slopes(out, run) -> None:
+    w = pd.read_csv(A / "robustness/outputs/csv/waterfall.csv")
+    w = w[w.step.str.startswith(tuple(STEPS))].reset_index(drop=True)
+    nulls = pd.read_csv(A / "robustness/outputs/csv/null_results.csv")
+    band = {s: nulls[(nulls.scheme == "shell6") & (nulls["sample"] == lab) & (nulls.null == "N2")].iloc[0]
+            for s, lab in (("pos", "divergence above zero"), ("all", "all"))}
+    rows = []
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 3.3), sharey=True)
+    for ax, key, col, lab, letter in ((axes[0], "pos", "b_div_pos", "Slope, divergence above zero", "a"),
+                                      (axes[1], "all", "b_all", "Slope, all sessions", "b")):
+        lo, hi = float(band[key].b_null_p025), float(band[key].b_null_p975)
+        ax.axvspan(lo, hi, color="0.85", lw=0, label="N2 null, 2.5 to 97.5 percentile (final specification)")
+        ax.axvline(0, color="black", lw=0.7)
+        y = np.arange(len(w))
+        b, l, h = w[col], w[f"{col}_ci_low"], w[f"{col}_ci_high"]
+        ax.errorbar(b, y, xerr=[b - l, h - b], fmt="o", ms=4.5, mfc="black", mec="black", ecolor="black",
+                    elinewidth=0.9, capsize=0)
+        ax.set_xlabel(lab)
+        panel(ax, letter)
+        rows += [{"panel": letter, "step": r.step, "slope": getattr(r, col), "ci_low": getattr(r, f"{col}_ci_low"),
+                  "ci_high": getattr(r, f"{col}_ci_high"), "n": int(r.n_div_pos if key == "pos" else r.n_repair),
+                  "null_band_low": lo, "null_band_high": hi} for r in w.itertuples()]
+    axes[0].set_yticks(range(len(w)), [s.split(" ", 1)[0] + "  " + s.split(" ", 1)[1] for s in w.step])
+    axes[0].invert_yaxis()
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", frameon=False)
+    d = pd.DataFrame(rows)
+    a_ = d[d.panel == "a"].reset_index(drop=True)
+    first, last = a_.iloc[0], a_.iloc[-1]
+    steps = a_.slope.diff()
+    k = int(steps.abs().idxmax())
+    lo, hi = float(band["pos"].b_null_p025), float(band["pos"].b_null_p975)
+    where = "lies below" if last.ci_high < lo else "lies above" if last.ci_low > hi else "overlaps"
+    facts = {"figure": "fig_repair_slopes", "y": "waterfall step", "x": "OLS slope of repair on divergence with clustered 95% CI",
+             "values": d.to_dict("records"),
+             "pattern": (f"Above zero divergence the slope {moved(first.slope, last.slope)} from {first.slope:.3f} under the "
+                         f"paper's definitions to {last.slope:.3f} [{last.ci_low:.3f}, {last.ci_high:.3f}] under the final "
+                         f"specification; the largest single change ({steps.iloc[k]:+.3f}) is at step {a_.step[k]}. The final "
+                         f"estimate's CI {where} the N2 null band [{lo:.3f}, {hi:.3f}].")}
+    write(fig, "fig_repair_slopes", out, d, facts, run)
+
+
+FIGURES = {"fig_omission": fig_omission, "fig_length": fig_length, "fig_divergence": fig_divergence,
+           "fig_repair_slopes": fig_repair_slopes}
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_config()
+    run = start_run(__file__, cfg)
+    out = pathlib.Path(args.out) if args.out else OUT.root / "figures"
+    run.config_block({"out": rel(out), "figures": len(FIGURES)})
+    style()
+    with run.step("drawing", total=1) as st:
+        for name, fn in FIGURES.items():
+            fn(out, run)
+        st.detail(f"{len(FIGURES)} figures")
+    save_json({"figures": list(FIGURES)}, OUT.json("figures_manifest.json"), run, manifest=run_manifest(run, cfg))
+    run.summary({"figures": len(FIGURES)})
+    run.done()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

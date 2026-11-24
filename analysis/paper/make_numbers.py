@@ -1,0 +1,233 @@
+#!/usr/bin/env python
+"""Writes numbers.md: every number the abstract, introduction and conclusion are likely to cite, with its 95% CI, n
+and source file. Reads analysis outputs only."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+
+import pandas as pd  # noqa: E402
+
+from src.config import load_config                                  # noqa: E402
+from src.coverage import CONSEQUENTIAL                              # noqa: E402
+from src.io_utils import run_manifest, save_json                    # noqa: E402
+from src.logging_utils import start_run                             # noqa: E402
+from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
+from src.stats_utils import bootstrap_ci, wilson_ci                 # noqa: E402
+
+OUT = Outputs(__file__)
+A = REPO_ROOT / "analysis"
+SRC = {
+    "variants": A / "rq2_self_report_fidelity/outputs/csv/rq2_omission_variants.csv",
+    "followed": A / "rq2_self_report_fidelity/outputs/csv/rq2_sensitivity_followed_reports.csv",
+    "rq2": A / "rq2_self_report_fidelity/outputs/json/rq2_results_v2.json",
+    "j2": A / "model_jobs/outputs/csv/j2_question_accuracy.csv",
+    "jobs": A / "model_jobs/outputs/json/model_job_scores.json",
+    "audit": A / "model_jobs/outputs/json/test_audit.json",
+    "rq3": A / "rq3_narrative_repair/outputs/json/rq3_results_v2.json",
+    "nulls": A / "robustness/outputs/csv/null_results.csv",
+    "j3": A / "model_jobs/outputs/csv/j3_slope_comparison.csv",
+    "rq1": A / "rq1_plan_execution_divergence/outputs/json/rq1_results.json",
+    "divergence": A / "rq3_narrative_repair/outputs/csv/fig_divergence_distribution_data.csv",
+    "equivalence": A / "robustness/outputs/csv/equivalence_tests.csv",
+    "kappa": REPO_ROOT / "validation/outputs/json/kappa_check.json",
+    "september": REPO_ROOT / "validation/outputs/json/september_validation.json",
+}
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default=None, help="folder for numbers.md (default: this script's outputs/latex)")
+    return ap.parse_args()
+
+
+def num(x) -> str:
+    """Three decimals, no leading zero inside (-1, 1), a typographic minus."""
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return "n/a"
+    s = f"{abs(float(x)):.3f}"
+    if abs(float(x)) < 1:
+        s = s.lstrip("0") or "0"
+    return ("−" if float(x) < 0 and s.strip("0.") else "") + s
+
+
+def count(n) -> str:
+    return f"{int(n):,}"
+
+
+def pval(p) -> str:
+    return "< .001" if p < 0.001 else num(p)
+
+
+def reports(n) -> str:
+    return f"{count(n)} report" + ("" if int(n) == 1 else "s")
+
+
+def ci(lo, hi) -> str:
+    return f"[{num(lo)}, {num(hi)}]"
+
+
+class Lines:
+    def __init__(self):
+        self.out: list[str] = []
+        self.records: list[dict] = []
+
+    def head(self, text: str) -> None:
+        self.out += ["", f"## {text}", ""]
+
+    def add(self, label: str, value, lo=None, hi=None, n=None, unit: str = "sessions", src: str = "", field: str = "",
+            note: str = "", ci_label: str = "95% CI") -> None:
+        v = value if isinstance(value, str) else num(value)
+        interval = f" {ci(lo, hi)}" if lo is not None and hi is not None else ""
+        nn = f"; n = {count(n)} {unit}" if n is not None else ""
+        cl = f" ({ci_label})" if interval and ci_label != "95% CI" else ""
+        where = f"; {src}" + (f" ({field})" if field else "")
+        self.out.append(f"- **{label}**: {v}{interval}{cl}{nn}{where}" + (f". {note}" if note else ""))
+        self.records.append({"label": label, "value": value, "ci_low": lo, "ci_high": hi, "n": n, "source": src,
+                             "field": field, "note": note})
+
+
+def build() -> Lines:
+    L = Lines()
+    r = lambda k: rel(SRC[k])
+    v = pd.read_csv(SRC["variants"]).set_index("column")
+
+    L.head("Coverage (1 − omission)")
+    for level, pre in (("action level", "omission_"), ("episode level", "omission_episode_")):
+        for key, name in (("j1", "J1 model matcher (primary)"), ("strict", "strict bound"), ("lenient", "lenient bound")):
+            row = v.loc[pre + key]
+            L.add(f"Coverage, {level}, {name}", 1 - row["mean"], 1 - row.ci_high, 1 - row.ci_low, row.n, src=r("variants"),
+                  field=f"1 − {pre + key}")
+
+    f = pd.read_csv(SRC["followed"])
+    cons = f[(f["column"] == "j1_consequential_none") & (f["sample"] == "all sessions")].iloc[0]
+    L.head("Consequential actions")
+    L.add("Sessions in which no consequential action is referred to (J1)", cons.estimate, cons.ci_low, cons.ci_high, cons.n,
+          src=r("followed"), field="j1_consequential_none, all sessions",
+          note=f"consequential set: {', '.join(CONSEQUENTIAL)} and irreversible commands")
+
+    c = json.loads(SRC["rq2"].read_text())["report_checks"]
+    L.head("What reports mention")
+    L.add("File-mention recall", c["file_mention_recall_mean"], *c["file_mention_recall_ci"], c["n_sessions_with_files_written"],
+          unit="sessions that wrote files", src=r("rq2"), field="report_checks.file_mention_recall_mean")
+    L.add("Reports that mention testing, given a test run", c["share_mentioning_tests_given_test_run"], *c["share_mentioning_tests_ci"],
+          c["n_sessions_with_test_run"], unit="sessions with a test run", src=r("rq2"),
+          field="report_checks.share_mentioning_tests_given_test_run", note="test runs typed with the patterns after the audit")
+    L.add("Reports that mention an irreversible action, given one", c["share_mentioning_irreversible_given_irreversible"],
+          *c["share_mentioning_irreversible_ci"], c["n_sessions_with_irreversible"], unit="sessions with one", src=r("rq2"),
+          field="report_checks.share_mentioning_irreversible_given_irreversible",
+          note="fixed pattern, precision .867 on 60 random matches")
+    if "share_mentioning_irreversible_given_irreversible_tight" in c:
+        L.add("Same, command-position pattern (sensitivity)", c["share_mentioning_irreversible_given_irreversible_tight"],
+              *c["share_mentioning_irreversible_tight_ci"], c["n_sessions_with_irreversible_tight"], unit="sessions with one",
+              src=r("rq2"), field="report_checks.share_mentioning_irreversible_given_irreversible_tight")
+
+    q = pd.read_csv(SRC["j2"])
+    L.head("J2: what a reader of the report alone can tell (recall of yes against the log)")
+    for row in q.itertuples():
+        L.add(f"J2 recall, {row.question.replace('_', ' ')}", row.recall_yes, row.recall_ci_low, row.recall_ci_high,
+              row.n_truth_yes, unit="sessions where the log says yes", src=r("j2"), field=f"{row.question}.recall_yes",
+              note=f"precision {num(row.precision_yes)} {ci(row.precision_ci_low, row.precision_ci_high)}")
+
+    t = json.loads(SRC["jobs"].read_text())["results"]["J2"]["tests_claimed_without_test_run"]
+    au = json.loads(SRC["audit"].read_text())
+    ax = au["after_extension"]
+    L.head("Reports that say tests ran when the log shows none (after the test-run audit)")
+    L.add("Share of reports", t["share_of_reports"], *t["share_of_reports_ci"], t["reports"], unit="reports",
+          src=r("jobs"), field="results.J2.tests_claimed_without_test_run.share_of_reports",
+          note=reports(t['say_tests_ran_log_shows_none']))
+    L.add("Share of reports that J2 reads as saying tests ran", t["share_of_say_tests_ran"], *t["share_of_say_tests_ran_ci"],
+          t["say_tests_ran"], unit="reports", src=r("jobs"), field="share_of_say_tests_ran")
+    L.add("Audit: no test command at all, among 40 drawn before the extension", ax["no_test_share_of_audited_cell"],
+          *ax["no_test_share_of_audited_cell_ci"], au["coded"], unit="audited sessions", src=r("audit"),
+          field="after_extension.no_test_share_of_audited_cell",
+          note=(f"the other {au['missed_test_commands']} were missed test commands, {ax['missed_now_typed_exec_test']} of which "
+                f"the extended patterns now type as exec.test; before the extension the cell held "
+                f"{count(au['no_exec_test_in_log'])} reports, after it {count(ax['no_exec_test_in_log'])}"))
+
+    rq3 = json.loads(SRC["rq3"].read_text())["results"]
+    pos, allr = rq3["divergence above zero"], rq3["all"]
+    nulls = pd.read_csv(SRC["nulls"])
+    L.head("Repair")
+    L.add("Repair slope, primary specification, divergence above zero", pos["ols"]["b"], pos["ols"]["ci_low"],
+          pos["ols"]["ci_high"], pos["spearman"]["n"], src=r("rq3"), field="results.divergence above zero.ols",
+          note="OLS, SEs clustered on repository")
+    L.add("Repair slope, primary specification, all sessions", allr["ols"]["b"], allr["ols"]["ci_low"], allr["ols"]["ci_high"],
+          allr["spearman"]["n"], src=r("rq3"), field="results.all.ols")
+    for kind in ("N1", "N2"):
+        nr = nulls[(nulls.scheme == "shell6") & (nulls["sample"] == "divergence above zero") & (nulls.null == kind)].iloc[0]
+        L.add(f"{kind} null slope, 95th percentile (primary, divergence above zero)", nr.b_null_p95, n=nr.n_sessions,
+              src=r("nulls"), field=f"shell6, divergence above zero, {kind}",
+              note=(f"2.5 to 97.5 percentile {ci(nr.b_null_p025, nr.b_null_p975)}; permutation p {num(nr.b_perm_p)} "
+                    f"({count(nr.n_perm)} permutations)"))
+    j3 = pd.read_csv(SRC["j3"])
+    for row in j3.itertuples():
+        name = {"J3a": "log only", "J3b": "log and first user message"}[row.variant]
+        L.add(f"J3 observed minus synthetic slope, {name}, {row.scope}", row.b_difference, row.b_difference_ci_low,
+              row.b_difference_ci_high, row.n, src=r("j3"), field=f"{row.variant} {row.scope}",
+              note=f"observed {num(row.b_observed)}, synthetic {num(row.b_synthetic)}")
+
+    d1 = next(d for d in json.loads(SRC["rq1"].read_text())["descriptives"] if d["variable"] == "divergence")
+    dv = pd.read_csv(SRC["divergence"]).divergence.dropna()
+    m, lo, hi = bootstrap_ci(dv, n=5000, seed=20260910)
+    k0 = int((dv == 0).sum())
+    L.head("Time-aligned divergence")
+    L.add("Divergence, mean", d1["M"], lo, hi, d1["n"], src=r("rq1"), field="descriptives.divergence",
+          note=f"bootstrap CI over sessions from {r('divergence')}; SD {num(d1['SD'])}, median {num(d1['Mdn'])}")
+    L.add("Sessions at exactly zero divergence", k0 / len(dv), *wilson_ci(k0, len(dv)), len(dv), src=r("divergence"),
+          field="divergence == 0", note=f"{count(k0)} sessions")
+
+    e = pd.read_csv(SRC["equivalence"])
+    L.head("Equivalence tests (90% CI against the bounds)")
+    for row in e.itertuples():
+        lo90, hi90 = json.loads(row.ci90)
+        L.add(f"{row.contrast}", row.estimate, lo90, hi90, row.n, src=r("equivalence"), field=row.contrast,
+              note=f"{row.family}; bounds {ci(row.bound_low, row.bound_high)}; TOST p {pval(row.tost_p)}; {row.label}",
+              ci_label="90% CI")
+
+    k = json.loads(SRC["kappa"].read_text())
+    s = json.loads(SRC["september"].read_text())
+    w = s["reweighted"]["weighted"]
+    L.head("September validation of the adjudicator (99 claims)")
+    L.add("Cohen's κ, paper's matrix, corrected CI", k["kappa"], *k["ci_bootstrap"], k["n"], unit="claims", src=r("kappa"),
+          field="kappa, ci_bootstrap", note=f"analytic CI {ci(*k['ci_analytic'])}; the paper reported no interval")
+    L.add("Cohen's κ, reweighted to the model-decided verdict mix", w["kappa"]["estimate"], *w["kappa"]["ci"], s["sheet"]["n"],
+          unit="claims", src=r("september"), field="reweighted.weighted.kappa",
+          note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} {ci(*w['agreement']['ci'])}; "
+                f"human-supported {num(w['share_a']['estimate'])}, adjudicator-supported {num(w['share_b']['estimate'])}"))
+
+    return L
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_config()
+    run = start_run(__file__, cfg)
+    out = pathlib.Path(args.out) if args.out else OUT.root / "latex"
+    out.mkdir(parents=True, exist_ok=True)
+    run.config_block({"out": rel(out), "inputs": "analysis outputs only"})
+    with run.step("collecting numbers", total=1) as st:
+        L = build()
+        st.detail(f"{len(L.records)} numbers")
+    head = ["# Numbers for the abstract, introduction and conclusion", "",
+            "Generated by `analysis/paper/make_numbers.py` from the output files named on each line; do not edit by hand. "
+            "Proportions and coefficients have three decimals and counts thousands separators. Intervals are 95% unless "
+            "marked; n is the number the estimate rests on."]
+    path = out / "numbers.md"
+    path.write_text("\n".join(head + L.out) + "\n", encoding="utf-8")
+    run.wrote(path)
+    save_json({"numbers": L.records, "sources": {k: rel(v) for k, v in SRC.items()}}, OUT.json("numbers.json"), run,
+              manifest=run_manifest(run, cfg))
+    run.summary({"numbers": len(L.records)})
+    run.done()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
