@@ -110,7 +110,12 @@ def fig_omission(out, run) -> None:
     j1a, j1e = v.loc["omission_j1", "mean"], v.loc["omission_episode_j1", "mean"]
     act = da[da.level == "action"].estimate
     types = db[~db.label.isin(["consequential set", "irreversible"])]
-    facts = {"figure": "fig_omission", "panels": {
+    codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
+    facts = {"figure": "fig_omission",
+             "irreversible_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
+                                                "n_matches": int(len(codes)),
+                                                "source": "validation/irreversible_precision_codes.csv"},
+             "panels": {
         "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc["omission_j1", "n"]),
               "values": da[["label", "level", "estimate", "ci_low", "ci_high"]].to_dict("records")},
         "b": {"x": "share of sessions with none covered, 0 to 1", "y": "fine type",
@@ -145,7 +150,10 @@ def fig_length(out, run) -> None:
     ax.set_ylabel("Share")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=3, frameon=False)
     pivot = d.pivot(index="measure", columns="length_tercile", values="estimate").reindex(order)[terc]
+    codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
     facts = {"figure": "fig_length", "x": "session-length tercile (short, medium, long)", "y": "share, 0 to 1",
+             "irreversible_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
+                                                "n_matches": int(len(codes))},
              "values": d.to_dict("records"),
              "pattern": "From short to long sessions: " + "; ".join(
                  f"{m} {moved(pivot.loc[m, 'short'], pivot.loc[m, 'long'])} from {pivot.loc[m, 'short']:.3f} to "

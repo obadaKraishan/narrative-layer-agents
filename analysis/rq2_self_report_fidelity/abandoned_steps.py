@@ -221,7 +221,9 @@ def examples(d: pd.DataFrame, plans: pd.DataFrame, acts: pd.DataFrame, seed: int
             units = plans[(plans.session_id == r.session_id) & (plans.fine == TYPE[c]) & (plans.turn_number == r[f"{c}_t_p"])]
             g = acts[acts.session_id == r.session_id]
             sets = [action_type_set(t, cm, f) for t, cm, f in zip(g.tool_name, g.command, g.fine_type)]
-            own = g[[TYPE[c] in s_ for s_ in sets]]
+            restrict = (g.command.fillna("").astype(str).str.contains(RESTRICT[c]).to_numpy() if RESTRICT[c] is not None
+                        else np.ones(len(g), bool))
+            own = g[np.array([TYPE[c] in s_ for s_ in sets], bool) & restrict]
             cue = g[(g.tool_name.fillna("") + " " + g.command.fillna("")).str.contains(BROAD_CUES[c])]
             shown = own if len(own) else cue
             cmds = "; ".join(str(x) for x in shown.command.fillna(shown.target).head(3)) if len(shown) else "none"

@@ -113,7 +113,8 @@ def _words(*lemmas: str) -> str:
     for lemma in lemmas:
         head, _, rest = lemma.partition(" ")
         forms |= {f"{f} {rest}".strip() for f in _forms(head)}
-    return r"\b(?:" + "|".join(sorted((re.escape(f) for f in forms), key=len, reverse=True)) + r")\b"
+    # Longest first; ties sort alphabetically, so the pattern text is the same in every run.
+    return r"\b(?:" + "|".join(sorted((re.escape(f) for f in forms), key=lambda w: (-len(w), w))) + r")\b"
 
 
 _RUN = _words("run", "rerun", "re-run", "execute")

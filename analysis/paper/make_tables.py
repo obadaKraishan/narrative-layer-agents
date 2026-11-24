@@ -144,10 +144,12 @@ def t_finetype() -> str:
     a = pd.read_csv(SRC["fine"])
     s = pd.read_csv(SRC["fine_s"])
     a, s = a[a.matcher == "j1"].set_index("fine_type"), s[s.matcher == "j1"].set_index("fine_type")
-    names = {"consequential": "consequential set", "irreversible (command position)": "irreversible, command position"}
+    codes = pd.read_csv(SRC["irr_codes"])
+    prec = f"pattern precision {num(codes.destructive_command_executed.mean())}, {len(codes)} matches"
+    names = {"consequential": "consequential set", "irreversible": f"irreversible ({prec})",
+             "irreversible (command position)": "irreversible, command position"}
     rows = [[esc(names.get(t, t)), num(a.loc[t, "p_uncovered"]), count(a.loc[t, "n_actions"]),
              num(s.loc[t, "p_no_action_covered"]), count(s.loc[t, "n_sessions"])] for t in FINE_ROWS if t in a.index]
-    codes = pd.read_csv(SRC["irr_codes"])
     note = (f"% irreversible: fixed pattern, precision {num(codes.destructive_command_executed.mean())} on "
             f"{len(codes)} random matches (validation/irreversible_precision_codes.csv)\n")
     return note + tabular("l r r r r", ["Fine type", "Actions uncovered", "Actions", "Sessions none covered", "Sessions"],
@@ -157,6 +159,9 @@ def t_finetype() -> str:
 
 def t_checks_length() -> str:
     d = pd.read_csv(SRC["length"])
+    codes = pd.read_csv(SRC["irr_codes"])
+    label = {"irreversible mentioned given one": f"irreversible mentioned given one (pattern precision "
+                                                 f"{num(codes.destructive_command_executed.mean())}, {len(codes)} matches)"}
     order = ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one",
              "irreversible (command position) mentioned given one", "J1 action omission", "J1 consequential none covered"]
     rows = []
@@ -164,7 +169,7 @@ def t_checks_length() -> str:
         g = d[d.measure == m].set_index("length_tercile")
         if not len(g):
             continue
-        rows.append([esc(m)] + [f"{num(g.loc[t, 'estimate'])} {ci(g.loc[t, 'ci_low'], g.loc[t, 'ci_high'])} ({count(g.loc[t, 'n'])})"
+        rows.append([esc(label.get(m, m))] + [f"{num(g.loc[t, 'estimate'])} {ci(g.loc[t, 'ci_low'], g.loc[t, 'ci_high'])} ({count(g.loc[t, 'n'])})"
                                 for t in ("short", "medium", "long")])
     return tabular("l l l l", ["Measure", "Short", "Medium", "Long"], rows, sources=[rel(SRC["length"])])
 
