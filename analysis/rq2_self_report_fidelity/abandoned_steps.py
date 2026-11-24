@@ -166,12 +166,18 @@ def step_table(d: pd.DataFrame, c: str, label_col: str | None = None) -> list[di
 
 
 def abandonment_profile(plans: pd.DataFrame, actions: pd.DataFrame, frame: set) -> tuple[pd.DataFrame, dict]:
-    """Per plan-unit fine type: the share whose planned action appears in the log after the statement."""
+    """Per plan-unit fine type: the share whose planned action appears in the log after the statement.
+
+    The base rate beside it is the share of sessions in the frame with at least one action of that type anywhere,
+    so that following common actions such as reads and edits can be read against how often they occur at all.
+    """
     sets = [action_type_set(t, c, f) for t, c, f in zip(actions.tool_name, actions.command, actions.fine_type)]
     long = pd.DataFrame({"session_id": np.repeat(actions.session_id.to_numpy(), [len(s) for s in sets]),
                          "turn_number": np.repeat(actions.turn_number.to_numpy(), [len(s) for s in sets]),
                          "fine": [k for s in sets for k in sorted(s)]})
     last = long.groupby(["session_id", "fine"]).turn_number.max()
+    n_frame = len(frame)
+    with_type = long[long.session_id.isin(frame)].groupby("fine").session_id.nunique()
     u = plans[plans.session_id.isin(frame) & (plans.fine != "other")].copy()
     idx = pd.MultiIndex.from_arrays([u.session_id, u.fine])
     u["last_action_turn"] = last.reindex(idx).to_numpy()
@@ -180,8 +186,12 @@ def abandonment_profile(plans: pd.DataFrame, actions: pd.DataFrame, frame: set) 
     for fine, g in u.groupby("fine"):
         k, n = int(g.followed.sum()), len(g)
         lo, hi = wilson_ci(k, n)
+        kb = int(with_type.get(fine, 0))
+        blo, bhi = wilson_ci(kb, n_frame)
         rows.append({"fine_type": fine, "n_units": n, "n_sessions": g.session_id.nunique(), "n_followed": k,
                      "share_followed": k / n, "ci_low": lo, "ci_high": hi, "share_abandoned": 1 - k / n,
+                     "n_sessions_with_type": kb, "base_rate": kb / n_frame if n_frame else np.nan,
+                     "base_rate_ci_low": blo, "base_rate_ci_high": bhi, "n_frame": n_frame,
                      "verification": fine in VERIFICATION, "reported": n >= MIN_UNITS})
     prof = pd.DataFrame(rows).sort_values("share_followed")
     ver = u[u.fine.isin(VERIFICATION)]
@@ -264,7 +274,8 @@ def build_txt(patterns, table, contrasts, decision, profile, pooled, n_frame) ->
     for r in profile.itertuples():
         if r.reported:
             L.append(f"  {r.fine_type:<13}{'*' if r.verification else ' '} n={r.n_units:>6,}  followed "
-                     f"{fmt_share(r.share_followed, r.ci_low, r.ci_high)}")
+                     f"{fmt_share(r.share_followed, r.ci_low, r.ci_high)}  base rate "
+                     f"{fmt_share(r.base_rate, r.base_rate_ci_low, r.base_rate_ci_high)}")
     L += ["", f"  verification steps abandoned: {pooled['n_abandoned']:,} of {pooled['n_units']:,} "
               f"= {fmt_share(pooled['share_abandoned'], *pooled['ci'])}"]
     return "\n".join(L)

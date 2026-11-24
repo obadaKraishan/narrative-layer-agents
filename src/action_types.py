@@ -420,9 +420,9 @@ def _script_kind(name: str) -> str | None:
     return None
 
 
-# The Round 3 test-run audit added exec.test patterns: option values of package runners, task runners, run
-# wrappers, nested runners, tester binaries run through a package runner, and `make check`. With audit=False the
-# parser is the Round 2 one.
+# The parser the test-run audit introduced: option values of package runners, task runners, run wrappers, nested
+# runners, tester binaries run through a package runner, and `make check`. It applies to every fine type. With
+# audit=False the parser is the Round 2 one, which the cached model-job prompts were built with.
 _PKG_VALUE_FLAGS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"}
 _TASK_RUNNERS = {"mise", "just", "task", "turbo", "nx", "moon"}
 _TASK_WORDS = {"run", "run-many", "affected", "task", "tasks"}
@@ -595,26 +595,15 @@ def _shell_kind(command: str | None, audit: bool) -> str:
 def classify_shell(command: str | None, round2: bool = False) -> str:
     """Fine type of a shell command: highest-priority segment wins.
 
-    The audit's patterns only ever add exec.test. Where they would give another type, the Round 2 type stands.
-    round2=True types as before the audit, which is how the Round 2 model jobs saw the log.
+    round2=True types with the Round 2 parser, which is how the Round 2 model jobs saw the log.
     """
-    old = _shell_kind(command, audit=False)
-    if round2:
-        return old
-    new = _shell_kind(command, audit=True)
-    return new if new == "exec.test" else old
+    return _shell_kind(command, audit=not round2)
 
 
 @functools.lru_cache(maxsize=400_000)
 def shell_segment_types(command: str | None) -> frozenset:
-    """The fine type of every segment of a shell command. As in classify_shell, the audit only adds exec.test."""
-    out = set()
-    for seg in split_segments(command):
-        new, old = _classify_segment(seg, True), _classify_segment(seg, False)
-        kind = new if new == "exec.test" else old
-        if kind:
-            out.add(kind)
-    return frozenset(out)
+    """The fine type of every segment of a shell command."""
+    return frozenset(k for k in (_classify_segment(seg, True) for seg in split_segments(command)) if k)
 
 
 def action_type_set(tool: str | None, command: str | None, fine_type: str) -> frozenset:

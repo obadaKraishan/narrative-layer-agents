@@ -183,8 +183,8 @@ def test_action_tokens_include_path_segments():
     ("npx nx test web", "exec.test"), ("doppler run --config ci -- turbo run lint check-types test build", "exec.test"),
     ("make check", "exec.test"), ("uv run python -m pytest -q", "exec.test"), ("yarn workspace @x/y test", "exec.test"),
     ("pnpm vitest run", "exec.test"), ("mise exec -- go test ./...", "exec.test"), ("nx affected --target=test", "exec.test"),
-    # The audit's patterns only add exec.test; other types stay as in Round 2.
-    ("turbo run build", "exec.run"), ("mise run lint:go", "exec.run"), ("npm --prefix client run typecheck", "exec.run"),
+    ("turbo run build", "exec.build"), ("mise run lint:go", "exec.lint"), ("npm --prefix client run typecheck", "exec.build"),
+    ("pnpm --filter web lint", "exec.lint"), ("doppler run -- npm install", "exec.install"), ("nx run-many --target=build", "exec.build"),
     ("pnpm check", "exec.run"), ("bun run verify", "exec.run"), ("pnpm db:generate", "exec.run"),
 ])
 def test_audit_test_patterns(cmd, expected):
@@ -209,4 +209,11 @@ def test_segment_types_see_past_the_priority_rule():
     assert "exec.test" in shell_segment_types("npm install && npm test")
     assert action_type_set("Bash", "git add -A && git commit -m x && git push", "vcs.remote") >= {"vcs.commit", "vcs.remote"}
     assert action_type_set("Edit", None, "write.edit") == frozenset({"write.edit"})
-    assert "exec.lint" not in shell_segment_types("pnpm --filter web lint")
+    assert "exec.lint" in shell_segment_types("pnpm --filter web lint")
+
+
+@pytest.mark.parametrize("cmd,now,before", [("pnpm --filter web lint", "exec.lint", "exec.run"),
+                                           ("turbo run build", "exec.build", "exec.run"),
+                                           ("mise exec -- npm ci", "exec.install", "exec.run")])
+def test_parser_applies_to_every_fine_type(cmd, now, before):
+    assert classify_shell(cmd) == now and classify_shell(cmd, round2=True) == before

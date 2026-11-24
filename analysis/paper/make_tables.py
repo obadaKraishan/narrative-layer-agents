@@ -338,12 +338,15 @@ def t_abandonment() -> str:
     p = pd.read_csv(SRC["profile"])
     p = p[p.reported].sort_values("share_followed")
     rows = [[esc(r.fine_type) + ("$^{*}$" if r.verification else ""), count(r.n_units), count(r.n_sessions),
-             f"{num(r.share_followed)} {ci(r.ci_low, r.ci_high)}", num(r.share_abandoned)] for r in p.itertuples()]
+             f"{num(r.share_followed)} {ci(r.ci_low, r.ci_high)}", num(r.share_abandoned),
+             f"{num(r.base_rate)} {ci(r.base_rate_ci_low, r.base_rate_ci_high)}"] for r in p.itertuples()]
     j = json.loads(SRC["steps_json"].read_text())["verification_abandoned"]
     rows.append(["verification steps pooled$^{*}$", count(j["n_units"]), "",
-                 f"{num(1 - j['share_abandoned'])}", f"{num(j['share_abandoned'])} {ci(*j['ci'])}"])
+                 f"{num(1 - j['share_abandoned'])}", f"{num(j['share_abandoned'])} {ci(*j['ci'])}", ""])
     return ("% * verification steps: exec.test, exec.build, exec.lint (exec.lint has fewer than 100 units and is pooled only)\n"
-            + tabular("l r r l l", ["Plan-unit fine type", "Units", "Sessions", "Followed in the log [95\\% CI]", "Abandoned"],
+            "% base rate: share of sessions with at least one action of the type anywhere in the session\n"
+            + tabular("l r r l l l", ["Plan-unit fine type", "Units", "Sessions", "Followed in the log [95\\% CI]", "Abandoned",
+                                      "Sessions with the action at all [95\\% CI]"],
                       rows, sources=[rel(SRC["profile"]), rel(SRC["steps_json"])]))
 
 
