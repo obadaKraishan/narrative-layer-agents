@@ -14,7 +14,7 @@ from typing import Any
 from src.paths import LOGS_DIR
 
 __all__ = ["estimate_tokens", "CostEstimate", "estimate", "check_cap", "SpendCapExceeded", "spent_so_far",
-           "record_spend"]
+           "record_spend", "settle_spend", "spend_ledger"]
 
 SPEND_FILE = LOGS_DIR / "round_spend.json"
 
@@ -65,11 +65,35 @@ def check_cap(est_usd: float, spent_usd: float, cap_usd: float, what: str) -> No
             f"{what}: {est_usd:.4f} USD on top of {spent_usd:.4f} USD exceeds the cap of {cap_usd:.2f} USD")
 
 
+def spend_ledger() -> dict[str, Any]:
+    if not SPEND_FILE.exists():
+        return {"usd": 0.0, "entries": []}
+    led = json.loads(SPEND_FILE.read_text())
+    led.setdefault("entries", [])
+    return led
+
+
 def spent_so_far() -> float:
     """USD already committed this round, across every script that can spend."""
-    return float(json.loads(SPEND_FILE.read_text()).get("usd", 0.0)) if SPEND_FILE.exists() else 0.0
+    return float(spend_ledger().get("usd", 0.0))
 
 
-def record_spend(usd: float) -> None:
+def _write(led: dict[str, Any]) -> None:
     SPEND_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SPEND_FILE.write_text(json.dumps({"usd": spent_so_far() + usd}))
+    SPEND_FILE.write_text(json.dumps(led, indent=2))
+
+
+def record_spend(usd: float, job: str = "") -> None:
+    """Commit an estimate before calls are made."""
+    led = spend_ledger()
+    led["usd"] = float(led["usd"]) + usd
+    led["entries"].append({"job": job, "kind": "estimate", "usd": usd})
+    _write(led)
+
+
+def settle_spend(job: str, estimate_usd: float, actual_usd: float) -> None:
+    """Replace a committed estimate with the cost the API reported."""
+    led = spend_ledger()
+    led["usd"] = float(led["usd"]) - estimate_usd + actual_usd
+    led["entries"].append({"job": job, "kind": "actual", "usd": actual_usd, "replaces_estimate": estimate_usd})
+    _write(led)

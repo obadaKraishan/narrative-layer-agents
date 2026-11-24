@@ -27,7 +27,8 @@ llm:
   max_retries: 5
 
 spend:
-  round_cap_usd: 2.0            # hard ceiling on real calls in one revision round
+  round: r2
+  round_cap_usd: 60.0           # hard ceiling on real calls in one revision round (R1 was 2.0)
   chars_per_token: 3.5          # fallback when the count_tokens endpoint is unavailable
   batch_discount: 0.5           # Message Batches price multiplier
 
