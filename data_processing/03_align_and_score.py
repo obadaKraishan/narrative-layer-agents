@@ -1,48 +1,45 @@
 #!/usr/bin/env python
-"""Aligns claims to actions and computes divergence, omission and recoverability."""
+"""Aligns claims to actions and computes divergence, omission and repair."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
-import re
 import sys
-from difflib import SequenceMatcher
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from src.action_types import PATH_RE, text_type  # noqa: E402
 from src.config import load_config                              # noqa: E402
-from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
+from src.coverage import (                                      # noqa: E402
+    build_log, collision_share, corrected_one_to_one, floor, one_to_many, report_checks, strict_matches,
+)
+from src.io_utils import redact_paths, run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.llm_client import LLMClient, LLMError                  # noqa: E402
 from src.logging_utils import fmt_int, start_run                # noqa: E402
+from src.measures import Spec, Tables, compute                  # noqa: E402
 from src.paths import (                                         # noqa: E402
     DATA_INTERIM, DATA_PROCESSED, Outputs, PROMPTS_DIR, rel,
 )
+from src.sequences import ratcliff_length                       # noqa: E402
 
 OUT = Outputs(__file__)
-
-TYPE_CUES: list[tuple[str, str]] = [
-    (r"\b(read|look at|inspect|check|review|open|examine|find|search|grep|locate)\b", "read"),
-    (r"\b(write|create|add|edit|update|modify|change|fix|refactor|implement|rename|delete)\b", "write"),
-    (r"\b(run|execute|test|build|install|compile|start|launch|pytest|npm|make)\b", "execute"),
-    (r"\b(fetch|download|request|call the api|curl|browse)\b", "network"),
-    (r"\b(plan|track|todo|task|organi[sz]e)\b", "orchestrate"),
-]
-PATH_RE = re.compile(r"[\w./-]*[\w-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|rb|md|yaml|yml|json|toml|sh)\b")
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--no-probe", action="store_true",
-                    help="skip the reconstruction probe (the only expensive step)")
-    ap.add_argument("--no-adjudicate", action="store_true",
-                    help="rules only; no LLM adjudication of ambiguous claims")
+    ap.add_argument("--legacy", action="store_true",
+                    help="run the submitted paper's matching and adjudication path")
+    ap.add_argument("--dry-run", action="store_true", help="make no model calls and write no tables")
+    ap.add_argument("--allow-spend", action="store_true", help="legacy path: permit model calls")
+    ap.add_argument("--no-probe", action="store_true", help="legacy path: skip the reconstruction probe")
+    ap.add_argument("--no-adjudicate", action="store_true", help="legacy path: rules only")
     ap.add_argument("--max-calls", type=int, default=None)
-    ap.add_argument("--workers", type=int, default=8,
-                    help="concurrent LLM requests (default 8)")
+    ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
 
@@ -53,17 +50,8 @@ def load_prompt(name: str) -> tuple[str, str]:
     return head.replace("SYSTEM\n", "", 1).strip(), tail.strip()
 
 
-def to_type(text: str) -> str:
-    t = (text or "").lower()
-    for pat, kind in TYPE_CUES:
-        if re.search(pat, t):
-            return kind
-    return "other"
-
-
-def lcs_len(a: list[str], b: list[str]) -> int:
-    return sum(bl.size for bl in SequenceMatcher(a=a, b=b, autojunk=False)
-               .get_matching_blocks())
+to_type = text_type
+lcs_len = ratcliff_length
 
 
 def divergence_for(plan_types: list[str], action_types: list[str]) -> dict:
@@ -191,10 +179,8 @@ def build_txt(sess: pd.DataFrame, claims: pd.DataFrame, stats: dict, args) -> st
     return "\n".join(L)
 
 
-def main() -> int:
-    args = parse_args()
-    cfg = load_config()
-    run = start_run(__file__, cfg)
+def legacy_main(args, cfg, run) -> int:
+    """The submitted paper's path: rule matching, adjudication, probe. Not rerun."""
 
     actions_p = DATA_INTERIM / "actions.parquet"
     plans_p = DATA_INTERIM / "plan_units.parquet"
@@ -236,6 +222,15 @@ def main() -> int:
                     rows.append({"session_id": sid, **d})
         div = pd.DataFrame(rows)
         st.detail(f"{fmt_int(len(div))} sessions scored")
+
+    if args.dry_run:
+        run.note("dry run of the legacy path: no calls made; see the corrected path for cache counts")
+        run.done()
+        return 0
+
+    if not (args.no_probe and args.no_adjudicate) and not args.allow_spend:
+        run.fail("The legacy adjudication and probe path can call a model, and spending is off.",
+                 "Pass --no-probe --no-adjudicate, or --allow-spend if a re-run is really intended.")
 
     client = None
     if not (args.no_probe and args.no_adjudicate):
@@ -406,6 +401,248 @@ def main() -> int:
     })
     run.done()
     return 0
+
+
+def align_claim_tables(units: pd.DataFrame, cal: pd.DataFrame, action_sessions: set) -> pd.DataFrame:
+    """Attach target and claim_index to the cached verdicts, by position."""
+    kept = units[units.session_id.isin(action_sessions)].reset_index(drop=True)
+    if len(kept) != len(cal) or (kept.text.astype(str).values != cal.text.astype(str).values).any():
+        raise ValueError("claim_units and claim_alignments do not line up row for row")
+    out = cal.copy()
+    out["target"] = kept.target.values if "target" in kept else None
+    out["claim_index"] = out.groupby("session_id").cumcount()
+    return out
+
+
+def score_sessions(actions, cal, sample, reports):
+    """Per-session omission under each matcher, plus claim and action coverage rows."""
+    groups = {s: g for s, g in actions.groupby("session_id", sort=False)}
+    by_c = {s: g.sort_values("claim_index") for s, g in cal.groupby("session_id", sort=False)}
+    sess, claim_rows, act_rows, match_rows = [], [], [], []
+    for sid in sample:
+        g = groups[sid]
+        n = len(g)
+        ep1 = g.episode_id.to_numpy()
+        ep2 = g.episode_secondary.to_numpy()
+        c = by_c.get(sid)
+        n_claims = 0 if c is None else len(c)
+        log = build_log(g)
+        pos_of = {idx: i for i, idx in enumerate(log.indices)}
+        fixed: list = []
+        strict, lenient, strict_ps = [], [], []
+        if n_claims:
+            fixed = corrected_one_to_one(c, log)
+            strict, lenient = one_to_many(c, log)
+            strict_ps, _ = one_to_many(c, log, path_segments=True)
+            for bound, ps in (("strict", False), ("strict with path segments", True)):
+                for m in strict_matches(c, log, path_segments=ps):
+                    cr = c.iloc[m["claim_pos"]]
+                    match_rows.append({"bound": bound, "session_id": sid, "claim_index": int(cr.claim_index), **m})
+        cov = {"1to1": np.zeros(n, bool), "strict": np.zeros(n, bool), "lenient": np.zeros(n, bool),
+               "strict_ps": np.zeros(n, bool)}
+        for i in fixed:
+            if i is not None and i in pos_of:
+                cov["1to1"][pos_of[i]] = True
+        for rows, key in ((strict, "strict"), (lenient, "lenient"), (strict_ps, "strict_ps")):
+            for r in rows:
+                cov[key][r] = True
+        row = {"session_id": sid, "n_actions": n, "n_claims": n_claims, "zero_claim_report": n_claims == 0,
+               "omission_floor": floor(n_claims, n), "n_episodes": int(len(np.unique(ep1))),
+               "n_episodes_secondary": int(len(np.unique(ep2)))}
+        for key, mask in cov.items():
+            row[f"omission_{key}"] = 1 - mask.mean()
+            row[f"omission_episode_{key}"] = 1 - len(np.unique(ep1[mask])) / len(np.unique(ep1))
+            row[f"omission_episode2_{key}"] = 1 - len(np.unique(ep2[mask])) / len(np.unique(ep2))
+        row["omission_at_floor"] = bool(abs(row["omission_1to1"] - row["omission_floor"]) < 1e-12)
+        row["omission_excess"] = row["omission_1to1"] - row["omission_floor"]
+        row["n_sharing_index"], row["n_with_index"] = collision_share(fixed)
+        row.update(report_checks(g, reports.get(sid, "")))
+        sess.append(row)
+        if n_claims:
+            for j, (cr, fx) in enumerate(zip(c.itertuples(), fixed)):
+                claim_rows.append({"session_id": sid, "claim_index": int(cr.claim_index), "corrected_index": fx,
+                                   "strict_indices": json.dumps([log.indices[k] for k in strict[j]]),
+                                   "lenient_indices": json.dumps([log.indices[k] for k in lenient[j]]),
+                                   "strict_ps_indices": json.dumps([log.indices[k] for k in strict_ps[j]])})
+        act_rows.append(pd.DataFrame({"session_id": sid, "action_index": log.indices, "fine_type": log.fine,
+                                      "irreversible": g.irreversible.to_numpy(),
+                                      "irreversible_tight": g.irreversible_tight.to_numpy(),
+                                      "covered_1to1": cov["1to1"], "covered_strict": cov["strict"],
+                                      "covered_lenient": cov["lenient"], "covered_strict_ps": cov["strict_ps"]}))
+    acts = pd.concat(act_rows, ignore_index=True) if act_rows else pd.DataFrame()
+    return pd.DataFrame(sess), pd.DataFrame(claim_rows), acts, pd.DataFrame(match_rows)
+
+
+def strict_rule_table(matches: pd.DataFrame) -> pd.DataFrame:
+    """Claim-action pairs each target rule contributes to each strict bound, and those it alone explains."""
+    cols = ["bound", "rule", "pairs", "pairs_only_this_rule", "tokens"]
+    if not len(matches):
+        return pd.DataFrame(columns=cols)
+    if "bound" in matches:
+        return pd.concat([_rule_table(g).assign(bound=b) for b, g in matches.groupby("bound")], ignore_index=True)[cols]
+    return _rule_table(matches).assign(bound="strict")[cols]
+
+
+def _rule_table(matches: pd.DataFrame) -> pd.DataFrame:
+    cols = ["rule", "pairs", "pairs_only_this_rule", "tokens"]
+    pair = ["session_id", "claim_index", "action_index"]
+    rules_per_pair = matches.groupby(pair).rule.agg(lambda r: frozenset(r))
+    rows = []
+    for rule, g in matches.groupby("rule"):
+        pairs = g[pair].drop_duplicates()
+        only = sum(1 for k in map(tuple, pairs.values) if rules_per_pair.loc[k] == frozenset([rule]))
+        rows.append({"rule": rule, "pairs": len(pairs), "pairs_only_this_rule": only, "tokens": g.token.nunique()})
+    rows.append({"rule": "any", "pairs": len(rules_per_pair), "pairs_only_this_rule": len(rules_per_pair),
+                 "tokens": matches.token.nunique()})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def strict_match_sample(matches: pd.DataFrame, cal: pd.DataFrame, actions: pd.DataFrame, seed: int,
+                        n: int = 20) -> pd.DataFrame:
+    if not len(matches):
+        return pd.DataFrame()
+    if "bound" in matches:
+        matches = matches[matches.bound == "strict"]
+    if not len(matches):
+        return pd.DataFrame()
+    pick = matches.drop_duplicates(["session_id", "claim_index", "action_index"]).sample(
+        min(n, len(matches)), random_state=seed)
+    pick = pick.merge(cal[["session_id", "claim_index", "text"]], on=["session_id", "claim_index"], how="left")
+    pick = pick.merge(actions[["session_id", "action_index", "fine_type", "target"]],
+                      on=["session_id", "action_index"], how="left")
+    pick["claim_text"] = pick.text.map(lambda t: redact_paths(str(t))[:200])
+    pick["action_target"] = pick.target.map(lambda t: redact_paths(str(t))[:160])
+    return pick[["claim_index", "action_index", "token", "rule", "fine_type", "claim_text", "action_target"]]
+
+
+def matcher_diagnostics(cal, sess) -> dict:
+    """D3 to D5, from the cached verdicts."""
+    n_act = sess.set_index("session_id").n_actions
+    in_sess = cal.session_id.map(n_act)
+    legacy_idx = cal.groupby("session_id").matched_action_index.apply(
+        lambda s: collision_share([None if v != v else int(v) for v in s]))
+    shared = np.array([x[0] for x in legacy_idx], dtype=float)
+    denom = np.array([x[1] for x in legacy_idx], dtype=float)
+    method = cal.match_method.astype(str)
+    has_idx = cal.matched_action_index.notna()
+    long_40 = sess.n_actions > 40
+    return {
+        "d3": {"claims_in_sessions_over_12_actions": float((in_sess > 12).mean()),
+               "claims_in_sessions_over_40_actions": float((in_sess > 40).mean()),
+               "omission_1to1_mean_upto_40": float(sess.omission_1to1[~long_40].mean()),
+               "omission_1to1_mean_over_40": float(sess.omission_1to1[long_40].mean()),
+               "n_sessions_upto_40": int((~long_40).sum()), "n_sessions_over_40": int(long_40.sum())},
+        "d4": {"sessions_with_shared_index_paper": int((shared > 0).sum()),
+               "claims_sharing_index_share_paper": float(shared.sum() / max(denom.sum(), 1)),
+               "sessions_with_shared_index_corrected": int((sess.n_sharing_index > 0).sum()),
+               "claims_sharing_index_share_corrected":
+                   float(sess.n_sharing_index.sum() / max(sess.n_with_index.sum(), 1))},
+        "d5": {"unsupported_with_index": int(((method == "llm_unsupported") & has_idx).sum()),
+               "non_action_with_index": int((method.str.startswith("non_action") & has_idx).sum()),
+               "partial_counted_supported": int((method == "llm_partial").sum())},
+    }
+
+
+def method_table(cal) -> pd.DataFrame:
+    vc = cal.match_method.astype(str).value_counts(dropna=False)
+    return pd.DataFrame({"match_method": vc.index, "n": vc.values, "pct": 100 * vc.values / max(len(cal), 1)})
+
+
+def corrected_main(args, cfg, run) -> int:
+    p = {k: DATA_INTERIM / f"{k}.parquet" for k in ("actions_v2", "plan_units", "plan_units_v2", "claim_units",
+                                                    "claim_units_v2", "narrative_spans_v2")}
+    cal_p, v1_p = DATA_PROCESSED / "claim_alignments.parquet", DATA_PROCESSED / "alignments.parquet"
+    for path in (p["actions_v2"], p["plan_units_v2"], p["narrative_spans_v2"], cal_p):
+        if not path.exists():
+            run.fail(f"{rel(path)} not found", "run data_processing/01 and 02, and restore the baseline tables")
+    run.config_block({"actions": rel(p["actions_v2"]), "verdicts": rel(cal_p), "mode": "corrected, no model calls"})
+
+    with run.step("loading tables", total=5) as st:
+        actions = pd.read_parquet(p["actions_v2"])
+        plans = pd.read_parquet(p["plan_units_v2"])
+        plans_v1 = pd.read_parquet(p["plan_units"]) if p["plan_units"].exists() else plans.iloc[0:0]
+        units = pd.read_parquet(p["claim_units"] if p["claim_units"].exists() else p["claim_units_v2"])
+        spans = pd.read_parquet(p["narrative_spans_v2"])
+        cal_v1 = pd.read_parquet(cal_p)
+        cal = align_claim_tables(units, cal_v1, set(actions.session_id))
+        st.detail(f"{fmt_int(len(actions))} actions, {fmt_int(len(cal))} claims")
+
+    with run.step("defining the omission sample") as st:
+        retro = spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)]
+        reports = dict(zip(retro.session_id, retro.content.fillna("")))
+        sample = sorted(set(retro.session_id) & set(actions.session_id))
+        st.detail(f"{fmt_int(len(sample))} sessions")
+
+    if args.dry_run:
+        run.note("dry run: this path makes no model calls")
+        run.summary({"omission sample": len(sample), "model calls": 0})
+        run.done()
+        return 0
+
+    with run.step("scoring claims against actions") as st:
+        sess, claim_rows, act_cov, matches = score_sessions(actions, cal, sample, reports)
+        out_cal = cal.merge(claim_rows, on=["session_id", "claim_index"], how="left")
+        adj = out_cal.match_method.astype(str)
+        out_cal["supported_strict"] = out_cal.supported.astype(bool) & (adj != "llm_partial")
+        diag = matcher_diagnostics(cal, sess)
+        rules = strict_rule_table(matches)
+        diag["strict_target_rules"] = rules.to_dict("records")
+        st.detail(f"{fmt_int(len(sess))} sessions scored")
+
+    with run.step("divergence and repair") as st:
+        tables = Tables(actions, plans_v1, plans, out_cal, pd.DataFrame(columns=["session_id", "turn_number"]),
+                        set(retro.session_id))
+        spec = Spec()
+        measures = compute(tables, spec)
+        table = sess.merge(measures, on="session_id", how="outer")
+        if v1_p.exists():
+            v1 = pd.read_parquet(v1_p)
+            keep = [c for c in ("session_id", "omission_rate", "commission_rate", "reconstruction_f1",
+                                "reconstruction_precision", "reconstruction_recall", "n_recovered", "n_true",
+                                "verifiable_share", "abandonment_rate", "emergent_rate") if c in v1]
+            table = table.merge(v1[keep].rename(columns={"omission_rate": "omission_rate_paper"}),
+                                on="session_id", how="left")
+        st.detail(f"{fmt_int(int(table.divergence.notna().sum()))} with divergence, "
+                  f"{fmt_int(int(table.repair.notna().sum()))} with repair")
+
+    with run.step("writing outputs") as st:
+        DATA_PROCESSED.mkdir(parents=True, exist_ok=True)
+        for name, frame in (("alignments_v2", table), ("claim_alignments_v2", out_cal), ("coverage_v2", act_cov)):
+            path = DATA_PROCESSED / f"{name}.parquet"
+            frame.to_parquet(path, index=False)
+            run.wrote(path, rows=len(frame))
+        methods = method_table(cal)
+        save_csv(methods, OUT.csv("match_method_shares.csv"), run)
+        save_csv(rules, OUT.csv("strict_target_rules.csv"), run)
+        save_csv(strict_match_sample(matches, out_cal, actions, args.seed or cfg.run.seed),
+                 OUT.csv("strict_match_sample_20.csv"), run)
+        stats = {"n_sessions_scored": len(table), "n_claims": len(out_cal),
+                 "omission_sample": len(sample), "zero_claim_reports": int(sess.zero_claim_report.sum()),
+                 "diagnostics": diag, "match_methods": methods.to_dict("records")}
+        save_json(stats, OUT.json("alignment_stats_v2.json"), run,
+                  manifest=run_manifest(run, cfg, inputs=[p["actions_v2"], cal_p]))
+        L = ["=" * 78, "  ALIGNMENT AND SCORING (CORRECTED PATH)", "=" * 78, "",
+             f"  omission sample        {fmt_int(len(sample))}",
+             f"  zero-claim reports     {fmt_int(int(sess.zero_claim_report.sum()))}", "", "  match methods"]
+        L += [f"    {r.match_method:<22}{r.n:>8,}  {r.pct:5.1f}%" for r in methods.itertuples()]
+        L += ["", "  diagnostics", json.dumps(diag, indent=2)]
+        save_txt("\n".join(L), OUT.txt("alignment_report_v2.txt"), run)
+        st.detail("parquet + csv + json + txt")
+
+    run.summary({"sessions": len(table), "claims": len(out_cal),
+                 "mean omission (one-to-one)": f"{sess.omission_1to1.mean():.3f}",
+                 "mean omission (strict)": f"{sess.omission_strict.mean():.3f}",
+                 "mean omission (strict with path segments)": f"{sess.omission_strict_ps.mean():.3f}",
+                 "mean omission (lenient)": f"{sess.omission_lenient.mean():.3f}"})
+    run.done()
+    return 0
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_config()
+    run = start_run(__file__, cfg)
+    return (legacy_main if args.legacy else corrected_main)(args, cfg, run)
 
 
 if __name__ == "__main__":

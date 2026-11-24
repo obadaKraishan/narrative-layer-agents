@@ -16,7 +16,8 @@ import pandas as pd
 __all__ = [
     "describe", "cliffs_delta", "cohens_d", "bootstrap_ci", "icc",
     "logit_clustered", "ols_clustered", "ModelFit", "coef_table",
-    "holm", "mediation", "spearman",
+    "holm", "spearman", "kappa_ci", "kappa_from_labels", "equivalence", "SESOI", "SESOI_LN_OR",
+    "weighted_binary_agreement", "stratified_weighted_agreement", "wilson_ci",
 ]
 
 
@@ -201,7 +202,7 @@ def coef_table(fit: ModelFit) -> list[dict[str, Any]]:
     return out
 
 
-# corrections and mediation
+# corrections
 
 def holm(pvals: Sequence[float]) -> list[float]:
     """Holm-Bonferroni. Default family-wise correction for this project."""
@@ -216,45 +217,153 @@ def holm(pvals: Sequence[float]) -> list[float]:
     return [float(x) for x in adj]
 
 
-def mediation(df: pd.DataFrame, x: str, m: str, y: str, cluster: str = "repo_id",
-              n_boot: int = 5000, seed: int = 20260910) -> dict[str, Any]:
-    """Bootstrap indirect effect for RQ3: divergence -> fidelity -> recoverability.
+# agreement and equivalence
 
-    Percentile bootstrap over sessions, resampled within cluster structure by
-    resampling clusters, which is what makes the CI honest under nesting.
-    """
-    import statsmodels.formula.api as smf
-    d = df[[x, m, y, cluster]].dropna()
-    if len(d) < 30:
-        return {"error": f"only {len(d)} complete cases; mediation not fitted"}
+def kappa_ci(confusion, n_boot: int = 5000, seed: int = 20260910,
+             level: float = 0.95) -> dict[str, Any]:
+    """Cohen's kappa with the Fleiss-Cohen-Everitt (1969) SE and a bootstrap CI."""
+    from scipy.stats import norm
+    m = np.asarray(confusion, dtype=float)
+    n = m.sum()
+    if n == 0:
+        return {"n": 0, "kappa": float("nan")}
+    p = m / n
 
-    def paths(sample: pd.DataFrame) -> tuple[float, float, float]:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            a = smf.ols(f"{m} ~ {x}", data=sample).fit().params.get(x, np.nan)
-            full = smf.ols(f"{y} ~ {x} + {m}", data=sample).fit()
-        return a, full.params.get(m, np.nan), full.params.get(x, np.nan)
+    def _k(q):
+        po, pe = np.trace(q), float(q.sum(1) @ q.sum(0))
+        return (po - pe) / (1 - pe) if pe < 1 else float("nan")
 
-    a, b, cprime = paths(d)
+    po, pe, k = float(np.trace(p)), float(p.sum(1) @ p.sum(0)), _k(p)
+    row, col = p.sum(1), p.sum(0)
+    term = sum(p[i, i] * (1 - (row[i] + col[i]) * (1 - k)) ** 2 for i in range(len(p)))
+    term += (1 - k) ** 2 * sum(p[i, j] * (col[i] + row[j]) ** 2
+                               for i in range(len(p)) for j in range(len(p)) if i != j)
+    term -= (k - pe * (1 - k)) ** 2
+    se = float(np.sqrt(max(term, 0.0) / (n * (1 - pe) ** 2)))
+    z = norm.ppf(0.5 + level / 2)
+    se_1960 = float(np.sqrt(po * (1 - po) / n) / (1 - pe))
     rng = np.random.default_rng(seed)
-    clusters = d[cluster].unique()
-    inds = []
+    draws = rng.multinomial(int(n), p.ravel(), size=n_boot).reshape(n_boot, *p.shape) / n
+    boots = np.array([_k(d) for d in draws])
+    a = (1 - level) / 2 * 100
+    lo, hi = np.nanpercentile(boots, [a, 100 - a])
+    return {"n": int(n), "kappa": float(k), "agreement": po, "expected": pe, "se": se,
+            "ci_analytic": [float(k - z * se), float(k + z * se)],
+            "se_cohen1960": se_1960,
+            "ci_cohen1960": [float(k - z * se_1960), float(k + z * se_1960)],
+            "ci_bootstrap": [float(lo), float(hi)], "n_boot": n_boot}
+
+
+def kappa_from_labels(a: Sequence, b: Sequence, labels: Sequence | None = None,
+                      n_boot: int = 5000, seed: int = 20260910) -> dict[str, Any]:
+    ser_a, ser_b = pd.Series(list(a), dtype=object), pd.Series(list(b), dtype=object)
+    keep = ser_a.notna() & ser_b.notna()
+    ser_a, ser_b = ser_a[keep], ser_b[keep]
+    labs = list(labels) if labels is not None else sorted(set(ser_a) | set(ser_b), key=str)
+    m = pd.crosstab(ser_a, ser_b).reindex(index=labs, columns=labs, fill_value=0).to_numpy()
+    out = kappa_ci(m, n_boot=n_boot, seed=seed)
+    out["labels"], out["confusion"] = labs, m.tolist()
+    return out
+
+
+def weighted_binary_agreement(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> dict[str, float]:
+    """Shares, raw agreement and Cohen's kappa for two binary raters under case weights."""
+    a, b, w = np.asarray(a, bool), np.asarray(b, bool), np.asarray(w, float)
+    w = w / w.sum()
+    pa, pb, po = float(w @ a), float(w @ b), float(w @ (a == b))
+    pe = pa * pb + (1 - pa) * (1 - pb)
+    return {"share_a": pa, "share_b": pb, "agreement": po,
+            "kappa": (po - pe) / (1 - pe) if pe < 1 else float("nan")}
+
+
+def stratified_weighted_agreement(a, b, strata, population_shares: dict, n_boot: int = 5000,
+                                  seed: int = 20260910, level: float = 0.95,
+                                  sample_shares: dict | None = None) -> dict[str, Any]:
+    """Agreement and kappa reweighted from a stratified sample to the population's stratum shares.
+
+    Each case's weight is its stratum's population share over its sample share. Pass the whole
+    sample's shares as sample_shares when scoring a subset, so each case keeps its sampling
+    weight. The interval resamples cases with replacement within each stratum.
+    """
+    a, b = np.asarray(a, bool), np.asarray(b, bool)
+    s = np.asarray(list(strata), dtype=object)
+    levels = [k for k in population_shares if (s == k).any()]
+    idx = {k: np.flatnonzero(s == k) for k in levels}
+    total = sum(population_shares[k] for k in levels)
+
+    def weights(take):
+        w = np.zeros(len(take), float)
+        n = len(take)
+        for k in levels:
+            m = s[take] == k
+            if m.any():
+                share = sample_shares[k] if sample_shares is not None else m.sum() / n
+                w[m] = (population_shares[k] / total) / share
+        return w
+
+    full = np.arange(len(a))
+    est = weighted_binary_agreement(a, b, weights(full))
+    unw = weighted_binary_agreement(a, b, np.ones(len(a)))
+    rng = np.random.default_rng(seed)
+    draws = {k: [] for k in est}
+    draws_u = {k: [] for k in unw}
     for _ in range(n_boot):
-        pick = rng.choice(clusters, len(clusters), replace=True)
-        samp = pd.concat([d[d[cluster] == c] for c in pick], ignore_index=True)
-        try:
-            aa, bb, _ = paths(samp)
-            inds.append(aa * bb)
-        except Exception:
-            continue
-    inds = np.asarray([i for i in inds if np.isfinite(i)])
-    lo, hi = (np.percentile(inds, [2.5, 97.5]) if len(inds) > 100
-              else (np.nan, np.nan))
-    return {"a": float(a), "b": float(b), "c_prime": float(cprime),
-            "indirect": float(a * b), "indirect_ci": (float(lo), float(hi)),
-            "n": int(len(d)), "n_boot": int(len(inds)),
-            "proportion_mediated": float(a * b / (a * b + cprime))
-            if np.isfinite(cprime) and (a * b + cprime) else float("nan")}
+        take = np.concatenate([rng.choice(idx[k], len(idx[k]), replace=True) for k in levels])
+        r = weighted_binary_agreement(a[take], b[take], weights(take))
+        u = weighted_binary_agreement(a[take], b[take], np.ones(len(take)))
+        for k in est:
+            draws[k].append(r[k])
+            draws_u[k].append(u[k])
+    q = [(1 - level) / 2 * 100, 100 - (1 - level) / 2 * 100]
+    ci = lambda v: [float(x) for x in np.nanpercentile(v, q)]
+    return {"n": int(len(a)), "strata": {k: int(len(idx[k])) for k in levels},
+            "population_shares": {k: population_shares[k] / total for k in levels},
+            "weighted": {k: {"estimate": est[k], "ci": ci(draws[k])} for k in est},
+            "unweighted": {k: {"estimate": unw[k], "ci": ci(draws_u[k])} for k in unw},
+            "n_boot": n_boot, "seed": seed}
+
+
+def wilson_ci(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion."""
+    from scipy.stats import norm
+    if n == 0:
+        return float("nan"), float("nan")
+    z = norm.ppf(0.5 + level / 2)
+    p = k / n
+    den = 1 + z ** 2 / n
+    mid = (p + z ** 2 / (2 * n)) / den
+    half = z * np.sqrt(p * (1 - p) / n + z ** 2 / (4 * n ** 2)) / den
+    return float(mid - half), float(mid + half)
+
+
+SESOI = {"r": 0.10, "beta": 0.10, "d": 0.20}
+SESOI_LN_OR = 0.20 * np.pi / np.sqrt(3)
+
+
+def equivalence(estimate: float, se: float, bound: float, scale: str = "linear",
+                alpha: float = 0.05) -> dict[str, Any]:
+    """TOST on a symmetric bound, with the four-way label.
+
+    estimate and se are on the analysis scale (ln OR for logistic models, Fisher
+    z for correlations); bound is the half-width on that scale.
+    """
+    from scipy.stats import norm
+    z90, z95 = norm.ppf(1 - alpha), norm.ppf(1 - alpha / 2)
+    ci90 = (estimate - z90 * se, estimate + z90 * se)
+    ci95 = (estimate - z95 * se, estimate + z95 * se)
+    p_low = 1 - norm.cdf((estimate + bound) / se) if se > 0 else 0.0
+    p_high = norm.cdf((estimate - bound) / se) if se > 0 else 0.0
+    within = ci90[0] > -bound and ci90[1] < bound
+    differs = ci95[0] > 0 or ci95[1] < 0
+    label = ("different but within bounds" if within and differs
+             else "equivalent" if within
+             else "different" if differs else "inconclusive")
+    back = (lambda v: float(np.exp(v))) if scale == "log" else \
+           (lambda v: float(np.tanh(v))) if scale == "fisher" else float
+    return {"estimate": back(estimate), "se": float(se), "bound_low": back(-bound),
+            "bound_high": back(bound), "ci90": [back(ci90[0]), back(ci90[1])],
+            "ci95": [back(ci95[0]), back(ci95[1])], "tost_p": float(max(p_low, p_high)),
+            "label": label}
 
 
 if __name__ == "__main__":
@@ -265,15 +374,15 @@ if __name__ == "__main__":
         "divergence": rng.beta(2, 3, n),
     })
     lp = -0.8 + 1.6 * df.divergence
-    df["human_intervened"] = rng.binomial(1, 1 / (1 + np.exp(-lp)))
-    fit = logit_clustered("human_intervened ~ divergence", df, name="demo")
+    df["later_human_edit"] = rng.binomial(1, 1 / (1 + np.exp(-lp)))
+    fit = logit_clustered("later_human_edit ~ divergence", df, name="demo")
     t = fit.term("divergence")
     print(f"n={fit.n} clusters={fit.n_clusters} converged={fit.converged}")
     print(f"b={t['b']:.3f} SE={t['se']:.3f} p={t['p']:.4f} "
           f"OR={t['OR']:.2f} [{t['OR_low']:.2f}, {t['OR_high']:.2f}]")
     print("ICC:", round(icc(df, "divergence", "repo_id"), 4))
     print("Holm:", [round(x, 4) for x in holm([0.01, 0.04, 0.03])])
-    a = df[df.human_intervened == 1].divergence
-    b = df[df.human_intervened == 0].divergence
+    a = df[df.later_human_edit == 1].divergence
+    b = df[df.later_human_edit == 0].divergence
     d, ci = cliffs_delta(a, b)
     print(f"Cliff's delta = {d:.3f} [{ci[0]:.3f}, {ci[1]:.3f}]")

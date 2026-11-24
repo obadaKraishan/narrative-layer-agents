@@ -71,15 +71,16 @@ audits for unpinned revisions and unaccounted files.
 ### 3. Build the measures
 
 ```bash
-python data_processing/01_canonicalize_actions.py     # tool calls -> six action types
+python data_processing/01_canonicalize_actions.py     # tool calls -> fine types, episodes
 python data_processing/02_extract_narrative_units.py  # plan units and claim units
 python data_processing/03_align_and_score.py          # divergence, omission, probe
 python data_processing/04_build_analysis_dataset.py   # sessions.csv and claims.csv
 ```
 
-Steps 2 and 3 call a language model. Calls are cached on disk by snapshot,
-prompt and parameters, so re-running is free and returns identical output.
-Step 2 runs a one-call preflight before each batch.
+Step 2 reads its model outputs from the disk cache by snapshot, prompt and
+parameters, and stops if a prompt is uncached unless `--allow-spend --max-usd N`
+is given. `--dry-run` counts uncached calls and estimates their cost. Step 3 uses
+the cached adjudicator verdicts; `--legacy` runs the original path.
 
 A full run at the pinned snapshot costs approximately 70 USD.
 
@@ -98,31 +99,20 @@ Or `make all`.
 
 ## Validation
 
-Two measurement steps use a language model, and both were hand-validated.
-The results are in `validation/outputs/`.
+`validation/CODEBOOK.md` holds the coding rules. `validation/02_build_coding_tools.py`
+draws the samples and writes one self-contained HTML file per task and coder.
+`validation/03_score_human_coding.py` scores the exported CSV files.
+`validation/code_plans.py` covers plan extraction, including `--recount` for
+unit-level recall. `validation/01_validate_extractors.py --kappa-check` recomputes
+the adjudicator kappa interval from the published matrix.
 
-**Plan extraction** was scored against the prose the extractor read.
-`validation/code_plans.py` draws a sample of prospective spans, shows the
-agent's own text beside the units extracted from it, and records which units
-are not stated and whether any stated intention was missed. Reported in the
-paper: precision 0.807, span completeness 0.820, F1 0.814, against a
-threshold of 0.75 set before validation.
-
-**Claim adjudication** was scored against a blind binary hand coding.
-`validation/code_claims.py` presents one claim at a time with its session's
-action log and hides the model's verdict. Reported in the paper: Cohen's
-kappa 0.185, with the model judging 67% of sampled claims supported where
-hand coding judged 36%. The paper reports the commission rate this produces
-descriptively and draws no inference from it.
-
-To repeat either validation:
+Plan extraction reports unit precision and span completeness separately.
 
 ```bash
-python validation/01_validate_extractors.py    # draws the claim sheet
-python validation/code_claims.py               # binary hand coding
-python validation/code_plans.py --n 50         # plan extraction hand coding
-python validation/code_plans.py --score
-python validation/01_validate_extractors.py --score-sheet
+python validation/01_validate_extractors.py --kappa-check
+python validation/code_plans.py --recount
+python validation/02_build_coding_tools.py
+python validation/03_score_human_coding.py
 ```
 
 ---
@@ -138,7 +128,7 @@ setup/             environment and data-access checks
 data_collection/   corpus fetching and the provenance manifest
 data_processing/   canonicalisation, extraction, alignment, analysis tables
 validation/        measurement validation and the hand-coding tools
-analysis/          one directory per measure, each with its own outputs
+analysis/          one directory per measure, plus robustness/ and model_jobs/
 tests/             pytest suite and schema-matched fixtures
 data/, logs/       gitignored
 ```
@@ -156,12 +146,13 @@ corpus revisions and model snapshot that produced it. The seed is fixed at
 ## Tests
 
 ```bash
-make test        # 80 tests
+make test
 ```
 
-Covers path resolution, configuration validation, the logging and IO
-conventions, and the reporting rules, including that a result cannot be added
-to a report without an effect size. Fixtures in `tests/fixtures/` match the
+Covers path resolution, configuration validation, the logging and IO conventions,
+the reporting rules, the exact LCS, the action taxonomy, the matchers, the measures,
+and an end-to-end rehearsal of every script on a synthetic corpus with seeded model
+outputs. Fixtures in `tests/fixtures/` match the
 corpus schema, so the pipeline is testable without downloading the corpus.
 
 ---

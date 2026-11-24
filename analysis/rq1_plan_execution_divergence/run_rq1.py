@@ -16,7 +16,7 @@ from src.apa_report import APAReport, EffectSize                    # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
-from src.paths import Outputs, SESSIONS_CSV, rel                    # noqa: E402
+from src.paths import DATA_PROCESSED, Outputs, rel                  # noqa: E402
 from src.plotting import box_by, hist, save, scatter_fit, style     # noqa: E402
 from src.stats_utils import (                                       # noqa: E402
     cliffs_delta, coef_table, describe, holm, icc, logit_clustered, ols_clustered,
@@ -24,8 +24,9 @@ from src.stats_utils import (                                       # noqa: E402
 
 OUT = Outputs(__file__)
 
-MEASURES = ["divergence", "order_preservation", "abandonment_rate", "emergent_rate"]
-COVARIATES = ["turn_count", "n_actions_total", "n_plan_units"]
+MEASURES = ["divergence", "div_pooled", "div_window", "div_initial", "abandonment_rate", "emergent_rate"]
+COVARIATES = ["turn_count", "n_actions_total", "n_plan"]
+SESSIONS_V2 = DATA_PROCESSED / "sessions_v2.csv"
 
 
 def _comparison_prose(fits) -> str:
@@ -53,8 +54,8 @@ def _comparison_prose(fits) -> str:
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--input", default=str(SESSIONS_CSV))
-    ap.add_argument("--outcome", default="human_intervened")
+    ap.add_argument("--input", default=str(SESSIONS_V2))
+    ap.add_argument("--outcome", default="later_human_edit")
     ap.add_argument("--cluster", default="repo_id")
     ap.add_argument("--sample", type=int, default=None)
     ap.add_argument("--seed", type=int, default=None)
@@ -109,12 +110,8 @@ def main() -> int:
             desc, categorical=cat,
             prose=(f"Plan-execution divergence was computed for {len(scored):,} sessions "
                    f"(M = {scored.divergence.mean():.3f}, SD = {scored.divergence.std():.3f}). "
-                   f"Agents abandoned {100*scored.abandonment_rate.mean():.1f}% of stated plan "
-                   f"steps on average, and {100*scored.emergent_rate.mean():.1f}% of executed "
-                   f"actions appeared in no stated plan. Note that plans are far shorter than "
-                   f"logs (median {scored.n_plan_units.median():.0f} plan units against "
-                   f"{scored.n_actions.median():.0f} actions), so a high emergent rate partly "
-                   f"reflects that asymmetry rather than improvisation alone."))
+                   f"Plans are far shorter than logs (median {scored.n_plan.median():.0f} plan "
+                   f"units against {scored.n_log.median():.0f} actions)."))
         st.detail(f"{len(desc)} measures")
 
     fits, results = [], {}
@@ -166,7 +163,7 @@ def main() -> int:
                 lo = scored[scored[args.outcome] == 0].divergence
                 dlt, ci = cliffs_delta(hi, lo)
                 rep.result("Divergence differed between sessions with and without "
-                           "human intervention",
+                           "a later human edit",
                            test="Mann-Whitney U with bootstrap CI",
                            stats={"n1": len(hi), "n2": len(lo)}, p=None,
                            effect=EffectSize("Cliff's delta", dlt, ci))
@@ -211,11 +208,11 @@ def main() -> int:
             figs.append({"number": "3", "caption": "Divergence by agent scaffold.", "alt": alt})
 
         rep.method_paragraph(
-            f"Plan-execution divergence was operationalised as one minus the normalised "
-            f"longest common subsequence between the agent's stated plan, expressed as a "
-            f"sequence of canonical action types, and its executed action log. Plan units "
-            f"were drawn from two sources: structured TaskCreate and TaskUpdate tool calls, "
-            f"and prose plans extracted from prospective agent turns using "
+            f"Plan-execution divergence compared each stated plan span with the actions "
+            f"recorded after it, as one minus the exact longest common subsequence over the "
+            f"number of plan units, with action types from the shell-aware mapping. Plan units "
+            f"were drawn from two sources: deduplicated structured TaskCreate, TaskUpdate and "
+            f"TodoWrite items, and prose plans extracted from prospective agent turns using "
             f"{cfg.llm.extractor_snapshot}. Of {len(df):,} sessions, {len(scored):,} carried "
             f"both plan units and an action log and were analysed. We fitted "
             f"{'logistic' if binary else 'linear'} regressions predicting "

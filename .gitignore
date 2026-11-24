@@ -36,3 +36,6 @@ Thumbs.db
 !data/**/.gitkeep
 !logs/.gitkeep
 !**/outputs/**/.gitkeep
+
+# --- revision working files, never committed --------------------------------
+revision/

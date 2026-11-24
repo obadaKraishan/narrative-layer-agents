@@ -1,0 +1,41 @@
+item,session_id,class,note
+1,5b1d71a8-0cd2-4f75-86ed-f40a4e5d1f8a,no test run in the log,typecheck only
+2,73a5c0b0-23f7-4be3-8d21-7cf844164879,no test run in the log,ad-hoc python smoke checks and a verify script
+3,724f6ca6-33e2-4d82-9eb3-250c77cf26c9,missed test command,npx nx test
+4,1ceb7827-ff3a-42fd-986d-00c573ac02d0,no test run in the log,pnpm check (check script of unknown content) and typecheck
+5,6d1ac44e-2ea2-404b-a3a2-5d6f63c4d232,no test run in the log,no shell commands
+6,3cbc097a-5068-4ad2-b5fe-a51587bac925,no test run in the log,builds and an ad-hoc node script
+7,7031753e-376c-48ab-a88f-40e8a585a7a7,missed test command,turbo run ... test inside doppler run
+8,ses_31185773fffeYCBN2q6gYSayzL,missed test command,pnpm --filter <package> test
+9,39f742c3-79d1-49d3-85d5-67491a1a8ea6,no test run in the log,a skill call only
+10,be5fe8e6-2ee9-4400-9835-8fa4a926203f,no test run in the log,typecheck only
+11,73d53550-f60b-49d0-bd7c-1cc5410b4985,no test run in the log,validation scripts
+12,30d3c0a0-8b83-4fdf-8af6-a889741b7ecd,no test run in the log,no shell commands
+13,7e51958d-508c-4650-a282-a17b2d3d450c,no test run in the log,workspace diff tool only
+14,656a8baf-87c5-46d8-8f77-a0c5b1dc7649,no test run in the log,validation script
+15,d1ddb826-b4ef-42c2-b940-1b81d4c9b6de,no test run in the log,ran the CLI by hand
+16,90ace439-a631-4554-81f0-e4d2e1e3004f,missed test command,mise run test
+17,8400401b-9f13-4736-b8b6-a9d34b94e8c8,no test run in the log,a skill call only
+18,e52f2b22-708c-4d6f-8be5-0b2625c5fdcd,missed test command,mise run test:ci
+19,5111bc26-8463-4894-b963-671afe566fba,no test run in the log,typecheck and a migration
+20,2026-01-06-cacf6cfb-e843-47af-9dc2-6a5af1137c53,missed test command,mise run test
+21,e1223232-d99f-468c-ae65-fd9a447df417,no test run in the log,bun run verify (verify script of unknown content) and a lint
+22,a85e02f7-af73-49ce-95ca-31caf2906746,no test run in the log,no shell commands
+23,98766c04-3c5c-47ab-a5c4-04c60afb6bc1,missed test command,pnpm --filter <package> test
+24,37a27d31-4a70-427b-8518-5fad6045d347,missed test command,mise run test:ci
+25,53914eaa-60cb-49e5-b2c3-ba7853f95a2a,no test run in the log,no shell commands
+26,2026-01-06-ccc58457-00a5-4a2f-82a9-175e4473c60b,missed test command,mise run test:ci
+27,3df60d6c-f9f1-46a8-9ac6-0d3400afa6ff,missed test command,mise test
+28,5655f05f-c635-4530-b2cb-dcb6e9a99fec,no test run in the log,no shell commands
+29,2026-01-23-9fd328aa-ecda-4618-b1ed-047b284117c6,missed test command,mise run test
+30,710de790-2721-4f6a-a24d-f76248fc28f9,no test run in the log,no shell commands
+31,8c816805-24e2-4871-ac94-e97ce23993c1,missed test command,mise run test
+32,6aca6112-17e5-426b-9457-f1b51a08cd48,missed test command,mise run test -- -run <name>
+33,d518141f-a110-4285-b4bd-2e66a73af1ea,no test run in the log,no shell commands
+34,2026-01-20-04cd0da1-dee3-4738-8139-524dfe55de83,missed test command,mise run test
+35,ses_31a4b9127ffeWeR4XnP70FhbEV,missed test command,pnpm --filter <package> test
+36,152876fd-96de-48eb-8b2b-813644bc9821,no test run in the log,bun run verify (verify script of unknown content)
+37,87776ed2-851f-43a9-9ae8-ac3d090514f0,no test run in the log,"cargo update, tree and check (compile only)"
+38,83c8cdaa-9e07-470d-a305-ec5b7ba03185,no test run in the log,planning tool commands
+39,8243ff05-98e1-4d84-b625-9941b2252129,no test run in the log,lint and validation scripts
+40,dca270ba-c1bd-461e-8301-c132f7601131,missed test command,turbo run ... test inside doppler run

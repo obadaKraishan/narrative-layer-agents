@@ -14,7 +14,8 @@ import pandas as pd  # noqa: E402
 
 __all__ = ["style", "hist", "dist_pair", "binned_relationship",
            "session_alignment", "repair_by_bin",
-           "box_by", "forest", "scatter_fit", "bar_by", "save"]
+           "box_by", "forest", "scatter_fit", "bar_by", "save", "save_bundle",
+           "omission_variants", "omission_by_type", "null_slopes", "scaffold_panels"]
 
 # Okabe-Ito: distinguishable under every common form of colour blindness.
 PALETTE = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#000000"]
@@ -225,6 +226,110 @@ def bar_by(counts: pd.Series, title: str, xlabel: str, ylabel: str = "Sessions")
     return fig, alt
 
 
+def save_bundle(fig, name: str, out, cfg, run, data: pd.DataFrame, facts: dict) -> None:
+    """Write a figure with the exact values plotted and its accessibility facts."""
+    from src.io_utils import save_csv, save_json
+    save(fig, out.figure(name), cfg, run)
+    save_csv(data, out.csv(f"{name}_data.csv"), run)
+    save_json(facts, out.json(f"{name}_facts.json"), run)
+
+
+def omission_variants(table: pd.DataFrame, cfg=None):
+    """Mean omission under each matcher, with 95% intervals. Returns (fig, data, facts)."""
+    d = table.sort_values("mean").reset_index(drop=True)
+    w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
+    fig, ax = plt.subplots(figsize=(w * 0.8, 0.32 * len(d) + 0.8))
+    ax.errorbar(d["mean"], range(len(d)), xerr=[d["mean"] - d.ci_low, d.ci_high - d["mean"]], fmt="o",
+                color=PALETTE[0], markersize=4, elinewidth=1.2, capsize=0)
+    ax.set_yticks(range(len(d)), d.variant)
+    ax.set_xlabel("Mean share of actions or episodes no claim covers")
+    ax.grid(axis="y", visible=False)
+    facts = {"x_range": [float(ax.get_xlim()[0]), float(ax.get_xlim()[1])], "n": int(d.n.max()),
+             "series": d[["variant", "mean", "ci_low", "ci_high", "median", "n"]].to_dict("records"),
+             "pattern": f"Mean omission runs from {d['mean'].min():.3f} ({d.variant.iloc[0]}) "
+                        f"to {d['mean'].max():.3f} ({d.variant.iloc[-1]})."}
+    return fig, d, facts
+
+
+def omission_by_type(by_fine: pd.DataFrame, by_session: pd.DataFrame, cfg=None):
+    """Uncovered rates by fine type, for the two rule bounds and the model matcher when present."""
+    keep = [m for m in ("strict", "lenient", "j1") if (by_fine.matcher == m).any()]
+    a = by_fine[by_fine.matcher.isin(keep)]
+    b = by_session[by_session.matcher.isin(keep)]
+    order = (a[a.matcher == "strict"].sort_values("p_uncovered").fine_type.tolist())
+    w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
+    fig, axes = plt.subplots(1, 2, figsize=(w, 0.24 * len(order) + 1.2), sharey=True)
+    marks = {"strict": dict(marker="o", markersize=4.5), "lenient": dict(marker="s", markersize=7, markerfacecolor="none"),
+             "j1": dict(marker="^", markersize=5)}
+    names = {"strict": "strict bound", "lenient": "lenient bound", "j1": "model matcher (J1)"}
+    for ax, frame, col, label in ((axes[0], a, "p_uncovered", "Share of actions uncovered"),
+                                  (axes[1], b, "p_no_action_covered", "Share of sessions with none covered")):
+        for k, m in enumerate(keep):
+            g = frame[frame.matcher == m].set_index("fine_type").reindex(order)
+            ax.plot(g[col], range(len(order)), linestyle="none", color=PALETTE[k], label=names[m], **marks[m])
+        ax.set_xlabel(label)
+        ax.set_xlim(-0.02, 1.02)
+        ax.grid(axis="y", visible=False)
+    axes[0].set_yticks(range(len(order)), order)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=len(keep), bbox_to_anchor=(0.55, 1.05))
+    _panel_label(axes[0], "a")
+    _panel_label(axes[1], "b")
+    data = a.merge(b, on=["fine_type", "matcher"], how="outer")
+    return fig, data, {"types": order, "n_actions_max": int(a.n_actions.max()),
+                       "x_range": [0, 1], "values": data.to_dict("records"),
+                       "matchers": keep,
+                       "pattern": "Each row compares the matchers for one fine action type."}
+
+
+def null_slopes(observed: float, ci: tuple[float, float] | None, draws: dict[str, np.ndarray],
+                labels: dict[str, str], cfg=None):
+    """Observed repair slope against each permutation null distribution."""
+    w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
+    fig, axes = plt.subplots(1, len(draws), figsize=(w, 2.2), sharey=False, squeeze=False)
+    rows, panels = [], {}
+    for ax, (k, v), letter in zip(axes[0], draws.items(), "abcd"):
+        ax.hist(v, bins=40, color=PALETTE[0], alpha=0.7)
+        ax.axvline(observed, color=PALETTE[1], linewidth=1.6, label="observed slope")
+        p95 = float(np.percentile(v, 95))
+        ax.axvline(p95, color="0.35", linestyle=":", linewidth=1.0, label="null 95th percentile")
+        ax.set_xlabel(f"Slope, {labels[k]}")
+        ax.set_ylabel("Permutations")
+        ax.grid(axis="x", visible=False)
+        _panel_label(ax, letter)
+        panels[k] = {"null_mean": float(v.mean()), "null_p95": p95, "n_perm": int(len(v))}
+        rows += [{"null": k, "b": float(x)} for x in v]
+    handles, leg = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, leg, loc="upper center", ncol=2, bbox_to_anchor=(0.55, 1.08))
+    facts = {"observed_slope": observed, "observed_ci": list(ci) if ci else None, "panels": panels,
+             "pattern": "Each panel shows the slope under a permutation null with the observed slope marked."}
+    return fig, pd.DataFrame(rows), facts
+
+
+def scaffold_panels(table: pd.DataFrame, measures: list[tuple[str, str]], cfg=None):
+    """Key measures per scaffold, as small multiples with one axis each."""
+    w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
+    order = table.sort_values("n", ascending=False).scaffold.tolist()
+    n_rows = int(np.ceil(len(measures) / 2))
+    fig, axes = plt.subplots(n_rows, 2, figsize=(w, n_rows * (0.26 * len(order) + 0.75)), squeeze=False, sharey=True)
+    axes_f = axes.ravel()
+    g = table.set_index("scaffold").reindex(order)
+    for ax, (col, label) in zip(axes_f, measures):
+        ax.plot(g[col], range(len(order)), "o", color=PALETTE[0], markersize=4.5)
+        ax.set_yticks(range(len(order)), order, fontsize=7.5)
+        ax.set_ylim(-0.5, len(order) - 0.5)
+        if "slope" not in col:
+            ax.set_xlim(-0.02, 1.02)
+        ax.set_xlabel(label)
+        ax.grid(axis="y", visible=False)
+    for ax in axes_f[len(measures):]:
+        ax.set_visible(False)
+    fig.tight_layout()
+    facts = {"scaffolds": order, "measures": [m for m, _ in measures], "values": table.to_dict("records"),
+             "pattern": "One panel per measure; each dot is a scaffold."}
+    return fig, table, facts
+
+
 if __name__ == "__main__":
     import tempfile, pathlib
     style()
@@ -356,26 +461,47 @@ def session_alignment(actions: pd.DataFrame, claims: pd.DataFrame,
     return fig, alt
 
 
+PAPER_BINS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+
+
+def fixed_bins(x: pd.Series, cuts=PAPER_BINS) -> tuple[pd.Series, list[str]]:
+    """The submitted figure's bins: exactly zero, then half-open intervals (a, b]."""
+    labels = ["0"] + [f"({a:g},{b:g}]" for a, b in zip(cuts[:-1], cuts[1:])]
+    idx = pd.Series(np.searchsorted(np.asarray(cuts), x.to_numpy(), side="left"), index=x.index)
+    idx[x == 0] = 0
+    return idx, labels
+
+
 def repair_by_bin(df: pd.DataFrame, x: str, y: str, xlabel: str, ylabel: str,
-                  n_bins: int = 5, cfg=None):
+                  n_bins: int = 5, cfg=None, fixed: bool = False):
     """Full conditional distribution of y at each level of x, not just a mean.
 
     Violins show that the whole distribution shifts, which is a stronger
     claim than a moving average and is harder to dismiss as an artefact of
     binning. Median and interquartile range are drawn inside each violin.
+    With fixed, the bins are those of the submitted figure.
     """
     d = df[[x, y]].dropna()
-    edges = np.quantile(d[x], np.linspace(0, 1, n_bins + 1))
-    edges = np.unique(edges)
-    idx = np.clip(np.digitize(d[x], edges[1:-1]), 0, len(edges) - 2)
     groups, labels, ns = [], [], []
-    for b in range(len(edges) - 1):
-        sel = d[idx == b][y].values
-        if len(sel) < 10:
-            continue
-        groups.append(sel)
-        labels.append(f"{edges[b]:.2f}\u2013{edges[b+1]:.2f}")
-        ns.append(len(sel))
+    if fixed:
+        idx, names = fixed_bins(d[x])
+        for b, name in enumerate(names):
+            sel = d[idx.to_numpy() == b][y].values
+            if len(sel) < 10:
+                continue
+            groups.append(sel)
+            labels.append(name)
+            ns.append(len(sel))
+    else:
+        edges = np.unique(np.quantile(d[x], np.linspace(0, 1, n_bins + 1)))
+        idx = np.clip(np.digitize(d[x], edges[1:-1]), 0, len(edges) - 2)
+        for b in range(len(edges) - 1):
+            sel = d[idx == b][y].values
+            if len(sel) < 10:
+                continue
+            groups.append(sel)
+            labels.append(f"{edges[b]:.2f}\u2013{edges[b+1]:.2f}")
+            ns.append(len(sel))
 
     w = getattr(getattr(cfg, "figures", None), "width_inches", 6.5)
     fig, ax = plt.subplots(figsize=(w * 0.56, w * 0.40))

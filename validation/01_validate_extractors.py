@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -12,29 +13,36 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from src.action_types import text_type                             # noqa: E402
 from src.apa_report import APAReport, EffectSize                    # noqa: E402
 from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
-from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, rel    # noqa: E402
+from src.paths import DATA_DIR, DATA_INTERIM, DATA_PROCESSED, Outputs, rel  # noqa: E402
 from src.plotting import save, style                                # noqa: E402
+from src.stats_utils import kappa_ci, kappa_from_labels, stratified_weighted_agreement  # noqa: E402
 
 OUT = Outputs(__file__)
 SHEET = OUT.csv("adjudication_coding_sheet.csv")
+REPORTED_MATRIX = [[29, 7], [37, 26]]
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--n-claims", type=int, default=100,
-                    help="claims to draw for hand coding (default 100)")
     ap.add_argument("--score-sheet", action="store_true",
-                    help="score a coding sheet you have already filled in")
+                    help="score the original coding sheet with the corrected kappa interval")
+    ap.add_argument("--september", action="store_true",
+                    help="score the September coding sheet: verdict mix, reweighting, D3 split, recurrence")
+    ap.add_argument("--kappa-check", action="store_true",
+                    help="only recompute kappa from the matrix reported in the paper; reads no data")
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
 
 
 def score_plan_extraction(run, seed: int) -> dict:
-    p = DATA_INTERIM / "plan_units.parquet"
+    p = DATA_INTERIM / "plan_units_v2.parquet"
+    if not p.exists():
+        p = DATA_INTERIM / "plan_units.parquet"
     if not p.exists():
         run.fail(f"{rel(p)} not found", "run data_processing/02 first")
     plans = pd.read_parquet(p)
@@ -48,22 +56,8 @@ def score_plan_extraction(run, seed: int) -> dict:
     if not both:
         return {"error": "no session carries both plan sources"}
 
-    import re
-    CUES = [(r"\b(read|look|inspect|check|review|open|examine|find|search|grep)\b", "read"),
-            (r"\b(write|create|add|edit|update|modify|change|fix|refactor|delete)\b", "write"),
-            (r"\b(run|execute|test|build|install|compile|pytest|npm|make)\b", "execute"),
-            (r"\b(fetch|download|request|curl|browse)\b", "network"),
-            (r"\b(plan|track|todo|task)\b", "orchestrate")]
-
-    def ttype(s):
-        s = (s or "").lower()
-        for pat, k in CUES:
-            if re.search(pat, s):
-                return k
-        return "other"
-
     plans = plans.copy()
-    plans["type"] = plans.text.map(ttype)
+    plans["type"] = plans.text.map(text_type)
     rows = []
     for sid in both:
         g = plans[plans.session_id == sid]
@@ -85,38 +79,6 @@ def score_plan_extraction(run, seed: int) -> dict:
             "f1": float(d.f1.mean()), "f1_sd": float(d.f1.std())}
 
 
-def draw_coding_sheet(run, n: int, seed: int) -> pd.DataFrame:
-    p = DATA_PROCESSED / "claim_alignments.parquet"
-    if not p.exists():
-        run.fail(f"{rel(p)} not found", "run data_processing/03 first")
-    cal = pd.read_parquet(p)
-    llm = cal[cal.match_method.astype(str).str.startswith("llm_")].copy()
-    if not len(llm):
-        return pd.DataFrame()
-
-    # stratify by verdict so rare categories are represented
-    per = max(n // max(llm.match_method.nunique(), 1), 5)
-    # sample per stratum rather than groupby.apply, which is version-dependent
-    picks = []
-    for _, g in llm.groupby("match_method"):
-        picks.append(g.sample(min(len(g), per), random_state=seed))
-    sheet = pd.concat(picks, ignore_index=True)
-
-    actions = pd.read_parquet(DATA_INTERIM / "actions.parquet")
-    head = (actions.sort_values(["session_id", "action_index"])
-            .groupby("session_id").head(12))
-    head["_s"] = (head.action_type.fillna("other").astype(str) + ":"
-                  + head.target.fillna("-").astype(str).str.slice(0, 40))
-    ctx = {sid: " | ".join(g) for sid, g in head.groupby("session_id")._s}
-    sheet["action_context"] = sheet.session_id.map(ctx)
-    sheet["llm_verdict"] = sheet.match_method.str.replace("llm_", "", regex=False)
-    out = sheet[["session_id", "text", "claim_type", "llm_verdict",
-                 "action_context"]].copy()
-    out.insert(4, "your_verdict", "")     # supported | partial | unsupported
-    out.insert(5, "notes", "")
-    return out
-
-
 def score_coding_sheet(run) -> dict:
     """Prefer the BINARY column. Report the three-way only as context.
 
@@ -133,6 +95,9 @@ def score_coding_sheet(run) -> dict:
 
     out: dict = {}
     bin_labels = ["supported", "unsupported"]
+    acts_p = DATA_INTERIM / "actions_v2.parquet"
+    n_actions = (pd.read_parquet(acts_p, columns=["session_id"]).groupby("session_id").size()
+                 if acts_p.exists() else pd.Series(dtype=float))
     col_bin = "your_verdict_binary"
     if col_bin in s:
         b = s[s[col_bin].astype(str).str.strip().str.lower().isin(bin_labels)]
@@ -147,11 +112,19 @@ def score_coding_sheet(run) -> dict:
                 "n_coded": int(len(y_you)),
                 "agreement": float((y_you == y_llm).mean()),
                 "kappa": float(cohen_kappa_score(y_you, y_llm, labels=bin_labels)),
+                "kappa_interval": kappa_from_labels(y_you, y_llm, labels=bin_labels),
                 "labels": bin_labels,
                 "confusion": confusion_matrix(y_you, y_llm, labels=bin_labels).tolist(),
                 "hand_coded_supported_share": float((y_you == "supported").mean()),
                 "adjudicator_supported_share": float((y_llm == "supported").mean()),
             })
+            if len(n_actions):
+                n = b.session_id.map(n_actions)[keep]
+                for label, mask in (("session has at most 12 actions", n <= 12),
+                                    ("session has more than 12 actions", n > 12)):
+                    if mask.sum() >= 5:
+                        out.setdefault("kappa_by_window", {})[label] = kappa_from_labels(
+                            y_you[mask], y_llm[mask], labels=bin_labels)
 
     col3 = "your_verdict_3way" if "your_verdict_3way" in s else "your_verdict"
     if col3 in s:
@@ -174,7 +147,7 @@ def score_coding_sheet(run) -> dict:
                 out = {"mode": "three_way", **three}
     if not out:
         return {"error": "no column has 20+ coded rows; "
-                         "run  python validation/code_claims.py"}
+                         "the original coding tool has been retired; see validation/02_build_coding_tools.py"}
     return out
 
 
@@ -224,7 +197,7 @@ def build_report(cfg, run, plan_res, adj_res, args) -> APAReport:
 
     if adj_res and "error" not in adj_res:
         k, n = adj_res["kappa"], adj_res["n_coded"]
-        se = np.sqrt(max(k * (1 - k), 1e-6) / n)
+        interval = adj_res["kappa_interval"]
         mode = adj_res.get("mode", "binary")
         note = ""
         ctx = adj_res.get("three_way_context")
@@ -237,8 +210,7 @@ def build_report(cfg, run, plan_res, adj_res, args) -> APAReport:
         rep.result("The adjudicator agreed with hand coding on claim verdicts",
                    test=f"Cohen's kappa, {mode} coding",
                    stats={"n": n, "raw agreement": round(adj_res["agreement"], 3)},
-                   p=None, effect=EffectSize("kappa", k, (k - 1.96 * se, k + 1.96 * se),
-                                             decimals=3),
+                   p=None, effect=EffectSize("kappa", k, tuple(interval["ci_bootstrap"]), decimals=3),
                    note=note)
         rep.assumption("Adjudicator reliability",
                        f"kappa = {k:.3f} on {n} hand-coded claims ({mode})",
@@ -258,15 +230,131 @@ def build_report(cfg, run, plan_res, adj_res, args) -> APAReport:
                        action="Fill in the coding sheet, then re-run with --score-sheet.")
 
     rep.method_paragraph(
-        "Two measurement steps depend on a language model and were validated "
-        "separately. Plan extraction was scored against the structured plan "
-        "operations agents emit through TaskCreate and TaskUpdate, on the subset of "
-        "sessions carrying both a structured and a prose plan; this substitutes for "
-        "hand coding with a larger comparison against the agent's own machine-readable "
-        "plan. Claim adjudication, which decided roughly half of all claim verdicts, "
-        "was validated against hand coding of a stratified sample of claims, with "
-        "agreement reported as Cohen's kappa.")
+        "Prose plans and structured plans are compared on sessions carrying both; this is agreement "
+        "between two sources, not validation of extraction. Adjudicator verdicts are compared with the "
+        "original hand coding as Cohen's kappa with a Fleiss-Cohen-Everitt standard error and a "
+        "bootstrap percentile interval.")
     return rep
+
+
+def _september_mix(report: str) -> dict:
+    """Model-decided verdict counts and the commission rate from September's alignment report."""
+    counts = {k: int(v.replace(",", "")) for k, v in re.findall(r"llm_(supported|partial|unsupported)\s+([\d,]+)", report)}
+    m = re.search(r"commission rate\s+([\d.]+)%", report)
+    return {"counts": counts, "commission": float(m.group(1)) / 100 if m else None}
+
+
+def september(cfg, run) -> int:
+    """Section 1c of Round 3: the September adjudication sheet against the rerun and the population."""
+    sept = DATA_DIR / "september"
+    sheet_p, report_p = sept / "adjudication_coding_sheet.csv", sept / "alignment_report.txt"
+    for p in (sheet_p, report_p, DATA_PROCESSED / "claim_alignments.parquet"):
+        if not p.exists():
+            run.fail(f"{rel(p)} not found", "unzip the September outputs into the data folder's september/")
+    seed, n_boot = cfg.run.seed, cfg.stats.bootstrap_resamples
+    with run.step("verdict mix", total=4) as st:
+        mix = _september_mix(report_p.read_text())
+        total = sum(mix["counts"].values())
+        cal = pd.read_parquet(DATA_PROCESSED / "claim_alignments.parquet")
+        adj_p = DATA_PROCESSED / "adjudication_sample_1000.csv"
+        sub = cal[cal.session_id.isin(set(pd.read_csv(adj_p).session_id))] if adj_p.exists() else cal.iloc[0:0]
+        rerun = sub.match_method.astype(str).str.extract(r"^llm_(\w+)$")[0].value_counts().to_dict()
+        r_total = sum(rerun.values())
+        mix_rows = [{"verdict": v, "september_n": mix["counts"].get(v, 0),
+                     "september_share": mix["counts"].get(v, 0) / total if total else None,
+                     "rerun_n": int(rerun.get(v, 0)), "rerun_share": rerun.get(v, 0) / r_total if r_total else None}
+                    for v in ("supported", "partial", "unsupported")]
+        commission = {"september": mix["commission"],
+                      "rerun_adjudicated_1000": float(1 - sub.supported.astype(float).mean()) if len(sub) else None}
+        st.detail(f"{total:,} September model-decided claims")
+    with run.step("reweighting the sheet") as st:
+        s = pd.read_csv(sheet_p)
+        s = s[s.your_verdict_binary.astype(str).str.lower().isin(["supported", "unsupported"])]
+        hand = s.your_verdict_binary.str.lower().eq("supported").to_numpy()
+        stratum = s.llm_verdict.str.lower()
+        adj = stratum.isin(["supported", "partial"]).to_numpy()
+        pop = {k: mix["counts"][k] for k in ("supported", "partial", "unsupported")}
+        whole = stratified_weighted_agreement(hand, adj, stratum, pop, n_boot=n_boot, seed=seed)
+        unweighted_kappa = kappa_from_labels(np.where(hand, "supported", "unsupported"),
+                                             np.where(adj, "supported", "unsupported"), ["supported", "unsupported"],
+                                             n_boot=n_boot, seed=seed)
+        sample_shares = {k: float((stratum == k).mean()) for k in pop}
+        st.detail(f"kappa {whole['unweighted']['kappa']['estimate']:.3f} unweighted, "
+                  f"{whole['weighted']['kappa']['estimate']:.3f} weighted")
+    with run.step("D3 split by session length") as st:
+        acts = pd.read_parquet(DATA_INTERIM / "actions_v2.parquet", columns=["session_id"])
+        n_act = s.session_id.map(acts.groupby("session_id").size()).to_numpy()
+        cells = []
+        for label, mask in (("at most 12 actions", n_act <= 12), ("more than 12 actions", n_act > 12)):
+            r = stratified_weighted_agreement(hand[mask], adj[mask], stratum[mask], pop, n_boot=n_boot, seed=seed,
+                                              sample_shares=sample_shares)
+            cells.append({"cell": label, "n": int(mask.sum()), "by_stratum": r["strata"], **{
+                f"{w}_{k}": r[w][k]["estimate"] for w in ("unweighted", "weighted") for k in ("agreement", "kappa")},
+                **{f"{w}_{k}_ci": r[w][k]["ci"] for w in ("unweighted", "weighted") for k in ("agreement", "kappa")}})
+        st.detail(" / ".join(f"{c['cell']}: {c['n']}" for c in cells))
+    with run.step("recurrence and outputs") as st:
+        units = pd.read_parquet(DATA_INTERIM / "claim_units.parquet", columns=["session_id", "text"])
+        same = set(zip(units.session_id, units.text.astype(str)))
+        anywhere = set(units.text.astype(str))
+        sheet_all = pd.read_csv(sheet_p)
+        rec = {"n_claims": len(sheet_all),
+               "verbatim_in_same_session": int(sum((a, str(t)) in same for a, t in zip(sheet_all.session_id, sheet_all.text))),
+               "verbatim_anywhere": int(sum(str(t) in anywhere for t in sheet_all.text))}
+        res = {"verdict_mix": mix_rows, "commission": commission, "sampling_design":
+               "draw_coding_sheet at the baseline commit takes n // 3 claims from each adjudicator verdict",
+               "sheet": {"n": int(len(s)), "unweighted": whole["unweighted"], "unweighted_kappa_ci": {
+                   "bootstrap": unweighted_kappa["ci_bootstrap"], "analytic": unweighted_kappa["ci_analytic"]},
+                   "confusion_hand_rows_adjudicator_columns": unweighted_kappa["confusion"]},
+               "reweighted": whole, "d3_split": cells, "recurrence": rec}
+        rows = [{"analysis": "unweighted", "statistic": k, "estimate": v["estimate"], "ci_low": v["ci"][0],
+                 "ci_high": v["ci"][1], "n": len(s)} for k, v in whole["unweighted"].items()]
+        rows += [{"analysis": "reweighted to the verdict mix", "statistic": k, "estimate": v["estimate"],
+                  "ci_low": v["ci"][0], "ci_high": v["ci"][1], "n": len(s)} for k, v in whole["weighted"].items()]
+        for c in cells:
+            for w in ("unweighted", "weighted"):
+                for k in ("agreement", "kappa"):
+                    rows.append({"analysis": f"{c['cell']}, {w}", "statistic": k, "estimate": c[f"{w}_{k}"],
+                                 "ci_low": c[f"{w}_{k}_ci"][0], "ci_high": c[f"{w}_{k}_ci"][1], "n": c["n"]})
+        save_csv(pd.DataFrame(rows), OUT.csv("september_validation.csv"), run)
+        save_csv(pd.DataFrame(mix_rows), OUT.csv("september_verdict_mix.csv"), run)
+        save_json(res, OUT.json("september_validation.json"), run, manifest=run_manifest(run, cfg, inputs=[sheet_p]))
+        from src.io_utils import save_txt
+        L = ["SEPTEMBER ADJUDICATION SHEET", "", "verdict mix among model-decided claims (September | rerun on 1,000 sessions)"]
+        L += [f"  {r['verdict']:<12} {r['september_n']:>6,} {r['september_share']:.3f} | {r['rerun_n']:>5,} {r['rerun_share']:.3f}"
+              for r in mix_rows]
+        L += [f"  commission: September {commission['september']:.3f}, rerun {commission['rerun_adjudicated_1000']:.3f}", "",
+              f"  sampling: {res['sampling_design']}", ""]
+        L += [f"  {r['analysis']:<42} {r['statistic']:<10} {r['estimate']:.3f} [{r['ci_low']:.3f}, {r['ci_high']:.3f}] n={r['n']}"
+              for r in rows]
+        L += ["", f"  recurrence: {rec['verbatim_in_same_session']} of {rec['n_claims']} claim texts recur verbatim in the "
+                  f"same session, {rec['verbatim_anywhere']} anywhere"]
+        save_txt("\n".join(L), OUT.txt("september_validation.txt"), run)
+        st.detail("csv + json + txt")
+    run.summary({"weighted kappa": f"{whole['weighted']['kappa']['estimate']:.3f}",
+                 "unweighted kappa": f"{whole['unweighted']['kappa']['estimate']:.3f}"})
+    run.done()
+    return 0
+
+
+def kappa_check(cfg, run) -> int:
+    """D9: the interval for the matrix reported in the paper. Reads no data."""
+    res = kappa_ci(REPORTED_MATRIX, n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
+    res["matrix"] = REPORTED_MATRIX
+    m = np.asarray(REPORTED_MATRIX, dtype=float)
+    res["hand_supported_share"] = float(m[0].sum() / m.sum())
+    res["adjudicator_supported_share"] = float(m[:, 0].sum() / m.sum())
+    rows = [{"interval": "bootstrap percentile", "low": res["ci_bootstrap"][0], "high": res["ci_bootstrap"][1]},
+            {"interval": "Fleiss-Cohen-Everitt 1969", "low": res["ci_analytic"][0], "high": res["ci_analytic"][1]},
+            {"interval": "Cohen 1960 approximation", "low": res["ci_cohen1960"][0], "high": res["ci_cohen1960"][1]}]
+    save_csv(pd.DataFrame(rows), OUT.csv("kappa_check.csv"), run)
+    save_json(res, OUT.json("kappa_check.json"), run, manifest=run_manifest(run, cfg))
+    from src.io_utils import save_txt
+    L = [f"kappa = {res['kappa']:.3f} on n = {res['n']}, agreement {res['agreement']:.3f}"]
+    L += [f"{r['interval']:<30} [{r['low']:.3f}, {r['high']:.3f}]" for r in rows]
+    save_txt("\n".join(L), OUT.txt("kappa_check.txt"), run)
+    run.summary({"kappa": f"{res['kappa']:.3f}", "bootstrap": str(np.round(res["ci_bootstrap"], 3))})
+    run.done()
+    return 0
 
 
 def main() -> int:
@@ -274,8 +362,13 @@ def main() -> int:
     cfg = load_config()
     run = start_run(__file__, cfg)
     seed = args.seed or cfg.run.seed
-    run.config_block({"claims to draw": args.n_claims, "seed": seed,
-                      "mode": "score sheet" if args.score_sheet else "validate + draw"})
+    if args.kappa_check:
+        run.config_block({"mode": "kappa from the reported matrix"})
+        return kappa_check(cfg, run)
+    if args.september:
+        run.config_block({"mode": "September coding sheet", "seed": seed})
+        return september(cfg, run)
+    run.config_block({"seed": seed, "mode": "score sheet" if args.score_sheet else "validate"})
 
     with run.step("A: plan extraction vs the structured gold set", total=4) as st:
         plan_res = score_plan_extraction(run, seed)
@@ -288,19 +381,8 @@ def main() -> int:
 
     adj_res = None
     with run.step("B: claim adjudication") as st:
-        if args.score_sheet:
-            adj_res = score_coding_sheet(run)
-            st.detail(f"kappa = {adj_res['kappa']:.3f}" if "error" not in adj_res
-                      else adj_res["error"][:40])
-        else:
-            sheet = draw_coding_sheet(run, args.n_claims, seed)
-            if len(sheet):
-                save_csv(sheet, SHEET, run)
-                run.note(f"Coding sheet written: {rel(SHEET)}")
-                run.note("Fill in the 'your_verdict' column with supported / partial /")
-                run.note("unsupported, then re-run with --score-sheet.")
-            adj_res = score_coding_sheet(run) if SHEET.exists() else None
-            st.detail(f"{len(sheet)} claims drawn")
+        adj_res = score_coding_sheet(run) if SHEET.exists() else None
+        st.detail(f"kappa = {adj_res['kappa']:.3f}" if adj_res and "kappa" in adj_res else "no coding sheet")
 
     with run.step("building the report") as st:
         rep = build_report(cfg, run, plan_res, adj_res, args)

@@ -152,10 +152,23 @@ class LLMClient:
         }, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()
 
+    def _cache_file(self, key: str) -> pathlib.Path:
+        return self.cache_dir / key[:2] / f"{key}.json"
+
     def _cache_path(self, key: str) -> pathlib.Path:
-        d = self.cache_dir / key[:2]
-        d.mkdir(parents=True, exist_ok=True)
-        return d / f"{key}.json"
+        p = self._cache_file(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def is_cached(self, system: str, user: str) -> bool:
+        """True when every run of this exact prompt is already on disk."""
+        return all(self._cache_file(self._key(system, user, i)).exists()
+                   for i in range(max(1, self.n_runs)))
+
+    def cache_status(self, items: list[tuple[str, str]]) -> tuple[int, list[int]]:
+        """(cached count, indices of uncached items). Makes no calls and writes nothing."""
+        missing = [i for i, (s, u) in enumerate(items) if not self.is_cached(s, u)]
+        return len(items) - len(missing), missing
 
     # -- the call ---------------------------------------------------------
     def _one_call(self, system: str, user: str) -> tuple[str, str]:
@@ -192,7 +205,7 @@ class LLMClient:
         raise LLMError(f"{self.provider} call failed after {self.max_retries} tries: {last}")
 
     def complete(self, user: str, system: str = "", n_runs: int | None = None,
-                 use_cache: bool = True) -> LLMResult:
+                 use_cache: bool = True, cache_only: bool = False) -> LLMResult:
         """n_runs samples, majority vote, cached per run index."""
         n = n_runs if n_runs is not None else self.n_runs
         texts, served, any_cached = [], self.snapshot, False
@@ -209,6 +222,9 @@ class LLMClient:
                     continue
                 except Exception:
                     pass
+            if cache_only:
+                self.stats["cache_miss"] += 1
+                return LLMResult("", [], False, self.snapshot, self.provider, 0.0, "cache miss")
             try:
                 text, served = self._one_call(system, user)
             except LLMError as e:
@@ -238,7 +254,7 @@ class LLMClient:
             return False, f"{self.provider} unreachable: {e}"
 
     def map(self, items: list[tuple[str, str]], workers: int = 8,
-            progress=None) -> list["LLMResult"]:
+            progress=None, cache_only: bool = False) -> list["LLMResult"]:
         """Run many prompts concurrently. items = [(system, user), ...].
 
         Serial calls were the wrong choice for thousands of requests: 7,000
@@ -248,7 +264,7 @@ class LLMClient:
         out: list[LLMResult | None] = [None] * len(items)
         done = 0
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = {ex.submit(self.complete, u, s): i
+            futs = {ex.submit(self.complete, u, s, None, True, cache_only): i
                     for i, (s, u) in enumerate(items)}
             for f in as_completed(futs):
                 i = futs[f]

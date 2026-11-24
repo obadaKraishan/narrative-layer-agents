@@ -43,12 +43,17 @@ class LLMSettings:
     max_tokens: int
     timeout_seconds: int
     max_retries: int
+    matcher_snapshot: str = ""
+    oversight_snapshot: str = ""
+    synth_snapshot: str = ""
+    stronger_snapshot: str = ""
 
     @property
     def has_placeholders(self) -> bool:
         return any(
             str(s).startswith(_PLACEHOLDER_PREFIX)
-            for s in (self.extractor_snapshot, self.probe_snapshot)
+            for s in (self.extractor_snapshot, self.probe_snapshot, self.matcher_snapshot,
+                      self.oversight_snapshot, self.synth_snapshot, self.stronger_snapshot)
         )
 
 
@@ -107,6 +112,8 @@ class Config:
     corpora_hash: str
     config_path: pathlib.Path
     corpora_path: pathlib.Path
+    spend: dict[str, Any] = field(default_factory=dict)
+    prices: dict[str, Any] = field(default_factory=dict)
 
     # -- lookups ----------------------------------------------------------
     def corpus(self, key: str) -> Corpus:
@@ -135,6 +142,9 @@ class Config:
             "corpora_sha256": self.corpora_hash,
             "extractor_snapshot": self.llm.extractor_snapshot,
             "probe_snapshot": self.llm.probe_snapshot,
+            "matcher_snapshot": self.llm.matcher_snapshot,
+            "oversight_snapshot": self.llm.oversight_snapshot,
+            "synth_snapshot": self.llm.synth_snapshot,
             "temperature": self.llm.temperature,
             "corpus_revisions": {c.key: c.revision for c in self.enabled_corpora},
         }
@@ -229,6 +239,10 @@ def load_config(
         max_tokens=int(l.get("max_tokens", 4096)),
         timeout_seconds=int(l.get("timeout_seconds", 120)),
         max_retries=int(l.get("max_retries", 5)),
+        matcher_snapshot=str(l.get("matcher_snapshot", l["extractor_snapshot"])),
+        oversight_snapshot=str(l.get("oversight_snapshot", l["extractor_snapshot"])),
+        synth_snapshot=str(l.get("synth_snapshot", l["extractor_snapshot"])),
+        stronger_snapshot=str(l.get("stronger_snapshot", l["extractor_snapshot"])),
     )
     if strict_llm and llm.has_placeholders:
         raise ConfigError(
@@ -302,6 +316,7 @@ def load_config(
         figures=figures, corpora=corpora,
         config_hash=_sha256(cpath), corpora_hash=_sha256(kpath),
         config_path=cpath, corpora_path=kpath,
+        spend=dict(cdata.get("spend") or {}), prices=dict(cdata.get("prices_usd_per_mtok") or {}),
     )
 
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -14,21 +13,20 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import pandas as pd  # noqa: E402
 
 from src.config import load_config                              # noqa: E402
+from src.costs import check_cap, estimate, record_spend, spent_so_far  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.llm_client import LLMClient, LLMError                  # noqa: E402
 from src.logging_utils import fmt_int, start_run                # noqa: E402
-from src.paths import (                                         # noqa: E402
-    DATA_INTERIM, DATA_RAW, Outputs, PROMPTS_DIR, rel,
+from src.narrative import (                                     # noqa: E402
+    STRUCTURED_TOOLS, payload_shape, segment, structured_plans_dedup, structured_plans_legacy,
 )
+from src.paths import DATA_INTERIM, DATA_RAW, Outputs, PROMPTS_DIR, rel  # noqa: E402
 
 OUT = Outputs(__file__)
 
 NEEDED = ["session_id", "turn_number", "turn_type", "role", "content",
           "tool_name", "tool_input_json", "agent", "model", "repo_id"]
-
-PLAN_CUE = re.compile(
-    r"(?i)(?:(?:^|\n)\s*(?:1[.)]|[-*]\s)"
-    r"|\b(?:i'?ll|i will|let me|i'?m going to|plan:|steps?:|first,|next,|then i)\b)")
+MIN_CHARS = 20
 
 
 def parse_args():
@@ -37,13 +35,14 @@ def parse_args():
     ap.add_argument("--sample", type=int, default=None)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--structured-only", action="store_true",
-                    help="skip every LLM call; structured Task* plans only")
-    ap.add_argument("--max-calls", type=int, default=None,
-                    help="stop after N LLM calls (cost ceiling)")
-    ap.add_argument("--workers", type=int, default=8,
-                    help="concurrent LLM requests (default 8)")
-    ap.add_argument("--preflight-only", action="store_true",
-                    help="test the credentials and exit")
+                    help="skip every model call; structured plans only")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="count uncached calls and estimate their cost; call nothing and write no tables")
+    ap.add_argument("--allow-spend", action="store_true",
+                    help="permit uncached calls, up to --max-usd")
+    ap.add_argument("--max-usd", type=float, default=0.0)
+    ap.add_argument("--max-calls", type=int, default=None, help="stop after N model calls")
+    ap.add_argument("--workers", type=int, default=8)
     return ap.parse_args()
 
 
@@ -53,93 +52,18 @@ def load_prompt(name: str) -> tuple[str, str]:
     return head.replace("SYSTEM\n", "", 1).strip(), tail.strip()
 
 
-# stage 1 :: segmentation
-
-def segment(df: pd.DataFrame) -> pd.DataFrame:
-    """Label every assistant turn prospective, retrospective, or neither.
-
-    Position decides it. An assistant_response with a tool_use after it in the
-    same session is prospective; the last one is the self-report. This is a
-    rule, not a model, and it is the reason the LLM budget goes on extraction
-    rather than on segmentation.
-    """
-    spans = df[df.turn_type.isin(["assistant_response", "assistant_thinking"])].copy()
-    last_action = (df[df.turn_type == "tool_use"]
-                   .groupby("session_id").turn_number.max().rename("last_action_turn"))
-    spans = spans.join(last_action, on="session_id")
-    spans["last_action_turn"] = spans.last_action_turn.fillna(-1)
-
-    spans["span_role"] = "neither"
-    spans.loc[spans.turn_type == "assistant_thinking", "span_role"] = "prospective"
-    before = (spans.turn_type == "assistant_response") & \
-             (spans.turn_number < spans.last_action_turn)
-    spans.loc[before & spans.content.fillna("").str.contains(PLAN_CUE, regex=True),
-              "span_role"] = "prospective"
-    # the final assistant_response of a session is the self-report
-    idx = spans[spans.turn_type == "assistant_response"].groupby("session_id").turn_number.idxmax()
-    spans.loc[idx, "span_role"] = "retrospective"
-    spans["n_chars"] = spans.content.fillna("").str.len()
-    return spans
-
-
-# stage 2a :: structured plans, no LLM
-
-def structured_plans(df: pd.DataFrame) -> pd.DataFrame:
-    """Plan units from TaskCreate / TaskUpdate. Exact, free, and unarguable."""
-    t = df[df.tool_name.isin(["TaskCreate", "TaskUpdate", "TodoWrite"])].copy()
-    rows = []
-    for _, r in t.iterrows():
-        payload = r.get("tool_input_json") or r.get("content") or ""
-        try:
-            obj = json.loads(payload) if isinstance(payload, str) else payload
-        except Exception:
-            obj = None
-        texts: list[str] = []
-        if isinstance(obj, dict):
-            for key in ("todos", "tasks", "items", "content", "task", "description"):
-                v = obj.get(key)
-                if isinstance(v, str):
-                    texts.append(v)
-                elif isinstance(v, list):
-                    texts += [x.get("content") or x.get("task") or str(x)
-                              if isinstance(x, dict) else str(x) for x in v]
-        for i, txt in enumerate(t for t in texts if t and len(str(t)) > 3):
-            rows.append({"session_id": r.session_id, "turn_number": r.turn_number,
-                         "unit_index": i, "text": str(txt)[:300],
-                         "source": "structured", "tool_name": r.tool_name})
-    return pd.DataFrame(rows, columns=["session_id", "turn_number", "unit_index",
-                                       "text", "source", "tool_name"])
-
-
-# stage 2b :: LLM extraction
-
-def extract_units(spans: pd.DataFrame, client: LLMClient, prompt_file: str,
-                  kind: str, run, max_calls: int | None, step=None,
-                  workers: int = 8) -> pd.DataFrame:
-    """Parallel extraction with a live progress bar.
-
-    Requests are independent, so they run concurrently. Eight workers turns
-    three hours of serial calls into roughly twenty minutes.
-    """
+def build_items(spans: pd.DataFrame, prompt_file: str, max_calls: int | None) -> tuple[list, list]:
     system, user_tpl = load_prompt(prompt_file)
-    usable = [r for _, r in spans.iterrows() if len((r.content or "")) >= 20]
-    if max_calls is not None and len(usable) > max_calls:
-        run.warn(f"--max-calls={max_calls}: processing {max_calls} of {len(usable)} spans")
+    usable = [r for _, r in spans.iterrows() if len((r.content or "")) >= MIN_CHARS]
+    if max_calls is not None:
         usable = usable[:max_calls]
-    if not usable:
-        return pd.DataFrame()
+    return usable, [(system, user_tpl.replace("{PROSE}", (r.content or "")[:6000])) for r in usable]
 
-    items = [(system, user_tpl.replace("{PROSE}", (r.content or "")[:6000]))
-             for r in usable]
-    cb = (lambda d, n: step.progress(d, n, f"{d}/{n} spans")) if step else None
-    results = client.map(items, workers=workers, progress=cb)
 
+def parse_units(usable, results, kind: str, run) -> tuple[pd.DataFrame, int]:
     rows, n_bad = [], 0
     for r, res in zip(usable, results):
-        if res.error:
-            n_bad += 1
-            continue
-        parsed = res.json()
+        parsed = None if res.error else res.json()
         if not isinstance(parsed, list):
             n_bad += 1
             continue
@@ -152,61 +76,54 @@ def extract_units(spans: pd.DataFrame, client: LLMClient, prompt_file: str,
             if kind == "prose":
                 row["order"] = item.get("order", j + 1)
             else:
-                row.update(claim_type=item.get("type", "action"),
-                           target=item.get("target"),
+                row.update(claim_type=item.get("type", "action"), target=item.get("target"),
                            verifiable=bool(item.get("verifiable", False)))
             rows.append(row)
     if n_bad:
-        run.warn(f"{n_bad} of {len(usable)} span(s) returned no usable JSON "
-                 f"({100*n_bad/len(usable):.0f}%)")
-    return pd.DataFrame(rows)
+        run.warn(f"{n_bad} of {len(usable)} span(s) returned no usable JSON")
+    return pd.DataFrame(rows), n_bad
 
 
-def build_txt(spans, plans, claims, coverage, stats, args) -> str:
+def payload_examples(df: pd.DataFrame, seed: int) -> list[dict]:
+    t = df[df.tool_name.isin(STRUCTURED_TOOLS) & (df.turn_type == "tool_use")]
+    rows = []
+    for tool, g in t.groupby("tool_name"):
+        for _, r in g.sample(min(3, len(g)), random_state=seed).iterrows():
+            raw = r.get("tool_input_json") or r.get("content") or ""
+            try:
+                obj = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                obj = None
+            rows.append({"tool": tool, "shape": payload_shape(obj)})
+    return rows
+
+
+def tool_counts(df: pd.DataFrame, raw: pd.DataFrame, dedup: pd.DataFrame) -> pd.DataFrame:
+    rows = df[df.tool_name.isin(STRUCTURED_TOOLS)]
+    t = rows[rows.turn_type == "tool_use"]
+    calls = t.groupby("tool_name").agg(calls=("session_id", "size"), sessions=("session_id", "nunique"))
+    calls["rows_incl_results"] = rows.groupby("tool_name").size()
+    calls["sessions_with_units_raw"] = raw.groupby("tool_name").session_id.nunique()
+    calls["units_raw"] = raw.groupby("tool_name").size()
+    calls["units_dedup"] = dedup.groupby("tool_name").size()
+    calls["revised"] = dedup[dedup.revised].groupby("tool_name").size()
+    return calls.fillna(0).astype(int).reset_index()
+
+
+def build_txt(seg, counts, plans, claims, stats) -> str:
     W = 78
-    L = ["=" * W, "  NARRATIVE EXTRACTION REPORT", "  narrative-layer-agents", "=" * W, ""]
-    L += ["-" * W, "SEGMENTATION", "-" * W]
-    for role, n in spans.span_role.value_counts().items():
-        L.append(f"  {role:<16} {fmt_int(n):>9} span(s)")
-    L.append(f"  {'sessions':<16} {fmt_int(spans.session_id.nunique()):>9}")
-    L.append("")
-    L.append("  Segmentation is rule-based: an assistant_response before the last")
-    L.append("  tool call that contains plan language is prospective; the final")
-    L.append("  assistant_response is the self-report. No LLM budget is spent here.")
-    L.append("")
-
-    L += ["-" * W, "PLAN SOURCE COVERAGE", "-" * W]
-    for _, r in coverage.iterrows():
-        L.append(f"  {r['source']:<14} {fmt_int(r['units']):>8} units  "
-                 f"{fmt_int(r['sessions']):>6} sessions")
-    both = stats.get("sessions_with_both_sources", 0)
-    L.append("")
-    L.append(f"  Sessions carrying BOTH structured and prose plans: {fmt_int(both)}")
-    L.append("  These are the extractor gold set. validation/01 scores LLM plan")
-    L.append("  extraction against the exact Task* steps on exactly these sessions.")
-    L.append("")
-
-    L += ["-" * W, "UNITS EXTRACTED", "-" * W,
-          f"  plan units    {fmt_int(len(plans)):>9}",
-          f"  claim units   {fmt_int(len(claims)):>9}"]
+    L = ["=" * W, "  NARRATIVE EXTRACTION REPORT", "=" * W, "", "-" * W, "SEGMENTATION", "-" * W]
+    L += [f"  {k:<40} {fmt_int(v):>9}" for k, v in seg.items()]
+    L += ["", "-" * W, "STRUCTURED PLAN TOOLS", "-" * W,
+          f"  {'tool':<14}{'calls':>8}{'rows':>8}{'sessions':>10}{'raw':>9}{'dedup':>9}{'revised':>9}"]
+    L += [f"  {r.tool_name:<14}{r.calls:>8,}{r.rows_incl_results:>8,}{r.sessions:>10,}{r.units_raw:>9,}"
+          f"{r.units_dedup:>9,}{r.revised:>9,}" for r in counts.itertuples()]
+    L += ["  calls are tool_use rows; rows also count the tool_result row each call produces"]
+    L += ["", "-" * W, "UNITS", "-" * W, f"  plan units    {len(plans):>9,}", f"  claim units   {len(claims):>9,}"]
     if len(claims) and "claim_type" in claims:
-        for k, n in claims.claim_type.value_counts().items():
-            L.append(f"     {k:<12} {fmt_int(n):>8}")
-        if "verifiable" in claims:
-            v = claims.verifiable.mean()
-            L.append(f"  verifiable claims  {100*v:.1f}%")
-            L.append("  A claim is verifiable when it names something checkable in the")
-            L.append("  action log. Unverifiable claims are the raw material of RQ2's")
-            L.append("  valence asymmetry: vagueness is how a failure gets reported.")
-    L.append("")
-    if stats.get("llm"):
-        L += ["-" * W, "LLM", "-" * W]
-        for k, v in stats["llm"].items():
-            L.append(f"  {k:<16} {v}")
-        L.append("")
-    L += ["-" * W, "NEXT STEP", "-" * W,
-          "  python data_processing/03_align_and_score.py", "", "=" * W]
-    return "\n".join(L)
+        L += [f"     {str(k):<12} {fmt_int(n):>8}" for k, n in claims.claim_type.value_counts(dropna=False).items()]
+    L += ["", "-" * W, "MODEL CALLS", "-" * W, f"  {json.dumps(stats.get('llm'), default=str)}"]
+    return "\n".join(L + ["", "=" * W])
 
 
 def main() -> int:
@@ -214,129 +131,123 @@ def main() -> int:
     cfg = load_config()
     run = start_run(__file__, cfg)
     src = pathlib.Path(args.input) / "conversations.parquet"
+    seed = args.seed or cfg.run.seed
 
-    run.config_block({
-        "input": rel(src),
-        "sample": args.sample or "all sessions",
-        "mode": "structured only (no LLM)" if args.structured_only else "structured + LLM",
-        "llm snapshot": cfg.llm.extractor_snapshot,
-        "n_runs": cfg.run.n_runs,
-        "max calls": args.max_calls or "unlimited",
-        "workers": args.workers,
-    })
+    run.config_block({"input": rel(src), "sample": args.sample or "all sessions",
+                      "mode": "dry run" if args.dry_run else "structured only" if args.structured_only
+                      else "cached model outputs", "llm snapshot": cfg.llm.extractor_snapshot,
+                      "max spend usd": args.max_usd if args.allow_spend else 0})
     if not src.exists():
         run.fail(f"{rel(src)} not found", "python data_collection/01_fetch_primary_corpora.py")
 
-    with run.step("reading and sampling", total=6) as st:
+    with run.step("reading and sampling", total=5) as st:
         import pyarrow.parquet as pq
         avail = set(pq.ParquetFile(src).schema.names)
         df = pd.read_parquet(src, columns=[c for c in NEEDED if c in avail])
         if args.sample:
             keep = (pd.Series(sorted(df.session_id.unique()))
-                    .sample(min(args.sample, df.session_id.nunique()),
-                            random_state=args.seed or cfg.run.seed))
+                    .sample(min(args.sample, df.session_id.nunique()), random_state=seed))
             df = df[df.session_id.isin(set(keep))]
         st.detail(f"{fmt_int(df.session_id.nunique())} sessions")
 
     with run.step("segmenting narrative spans") as st:
-        spans = segment(df)
-        st.detail(f"{fmt_int(len(spans))} spans")
+        legacy = segment(df)
+        spans = segment(df, fix_thinking=True)
+        think = df[df.turn_type == "assistant_thinking"]
+        last_act = df[df.turn_type == "tool_use"].groupby("session_id").turn_number.max()
+        last_resp = legacy[legacy.span_role == "retrospective"].set_index("session_id").turn_number
+        retro_early = last_resp.index.intersection(last_act.index)
+        seg = {"prospective spans (paper rule)": int((legacy.span_role == "prospective").sum()),
+               "prospective spans (paper rule, usable text)":
+                   int(((legacy.span_role == "prospective") & (legacy.n_chars >= MIN_CHARS)).sum()),
+               "prospective spans (D7 rule)": int((spans.span_role == "prospective").sum()),
+               "spans changed by D7": int((legacy.span_role != spans.span_role).sum()),
+               "self-reports (retrospective spans)": int((spans.span_role == "retrospective").sum()),
+               "self-reports of at least 20 characters":
+                   int(((spans.span_role == "retrospective") & (spans.n_chars >= MIN_CHARS)).sum()),
+               "self-reports followed by a tool call":
+                   int((last_resp.loc[retro_early] < last_act.loc[retro_early]).sum()),
+               "sessions with a thinking turn": int(think.session_id.nunique()),
+               "median thinking length (characters)": int(think.content.fillna("").str.len().median())
+               if len(think) else 0}
+        st.detail(f"{seg['spans changed by D7']} spans changed")
 
-    with run.step("structured plans (Task*)") as st:
-        sp = structured_plans(df)
-        st.detail(f"{fmt_int(len(sp))} units, {sp.session_id.nunique() if len(sp) else 0} sessions")
+    with run.step("structured plans") as st:
+        raw, dedup = structured_plans_legacy(df), structured_plans_dedup(df)
+        counts = tool_counts(df, raw, dedup)
+        st.detail(f"{fmt_int(len(raw))} raw, {fmt_int(len(dedup))} deduplicated")
 
-    client = None
-    llm_stats = None
-    prose_plans = pd.DataFrame()
-    claims = pd.DataFrame()
+    prose_plans, claims, llm_stats = pd.DataFrame(), pd.DataFrame(), None
+    n_bad, n_attempted = 0, 0
+    plan_est = None
     if not args.structured_only:
         try:
             client = LLMClient(cfg.llm.extractor_snapshot, cfg)
         except LLMError as e:
-            run.warn(str(e).splitlines()[0])
-            run.warn("Continuing with structured plans only. Pin a snapshot and re-run "
-                     "to populate the prose arm.")
-        if client:
-            with run.step("preflight: one live call") as st:
-                ok, msg = client.preflight()
-                st.detail("ok" if ok else "FAILED")
-            if not ok:
-                keyvar = {"anthropic": "ANTHROPIC_API_KEY",
-                          "openai": "OPENAI_API_KEY",
-                          "openrouter": "ANCHOR_API_KEY"}.get(
-                              client.provider, "the provider's API key")
-                run.fail(
-                    "The model rejected a one-word test call, so a full run would "
-                    f"fail on every span.\n  {msg}\n"
-                    f"  snapshot={client.snapshot}  provider={client.provider}  "
-                    f"base_url={client.base_url or 'default'}",
-                    f"Check {keyvar} in .env. If the provider above is not the one "
-                    "you expected, the snapshot name in config.yaml is routing "
-                    "elsewhere. Nothing was spent.")
-
-    if client:
-        with run.step("extracting prose plans") as st:
+            run.fail(str(e).splitlines()[0], "Pin a snapshot in config/config.yaml.")
+        with run.step("model outputs (cache)") as st:
             pro = spans[spans.span_role == "prospective"]
-            prose_plans = extract_units(pro, client, "plan_extraction.txt", "prose",
-                                        run, args.max_calls, step=st,
-                                        workers=args.workers)
-            st.detail(f"{fmt_int(len(prose_plans))} units")
-        with run.step("extracting claims") as st:
             retro = spans[spans.span_role == "retrospective"]
-            claims = extract_units(retro, client, "claim_extraction.txt", "claim",
-                                   run, args.max_calls, step=st,
-                                   workers=args.workers)
-            st.detail(f"{fmt_int(len(claims))} units")
-        llm_stats = client.summary()
-    else:
-        run.note("skipped: prose plan and claim extraction (no LLM client)")
-        run.note("skipped: claim extraction")
+            p_use, p_items = build_items(pro, "plan_extraction.txt", args.max_calls)
+            c_use, c_items = build_items(retro, "claim_extraction.txt", args.max_calls)
+            items = p_items + c_items
+            hit, miss = client.cache_status(items)
+            plan_est = estimate(items, hit, miss, client.snapshot, cfg, output_tokens_per_call=120)
+            run.note(f"{hit:,} cached, {len(miss):,} uncached, estimated cost {plan_est.usd:.4f} USD")
+            n_attempted = len(items)
+            if args.dry_run:
+                st.detail("dry run: no calls made")
+            else:
+                if miss and not args.allow_spend:
+                    run.fail(f"{len(miss):,} prompts are not cached and spending is off.",
+                             "Run --dry-run and check the prompts, or pass --allow-spend --max-usd N.")
+                if miss:
+                    check_cap(plan_est.usd, spent_so_far(), min(args.max_usd, float(cfg.spend["round_cap_usd"])), "02 extraction")
+                    ok, msg = client.preflight()
+                    if not ok:
+                        run.fail(f"The model rejected a test call: {msg}", "Check the API key in .env.")
+                    record_spend(plan_est.usd)
+                only = not args.allow_spend
+                cb = lambda d, n: st.progress(d, n, f"{d}/{n} spans")
+                prose_plans, bad_p = parse_units(p_use, client.map(p_items, workers=args.workers, progress=cb,
+                                                                   cache_only=only), "prose", run)
+                claims, bad_c = parse_units(c_use, client.map(c_items, workers=args.workers, progress=cb,
+                                                              cache_only=only), "claim", run)
+                n_bad, llm_stats = bad_p + bad_c, client.summary()
+                st.detail(f"{fmt_int(len(prose_plans))} plan units, {fmt_int(len(claims))} claims")
 
-    plans = pd.concat([sp, prose_plans], ignore_index=True) if len(prose_plans) else sp
+    plans = pd.concat([dedup, prose_plans], ignore_index=True) if len(prose_plans) else dedup
 
     with run.step("writing outputs") as st:
-        DATA_INTERIM.mkdir(parents=True, exist_ok=True)
-        for name, frame in (("narrative_spans", spans), ("plan_units", plans),
-                            ("claim_units", claims)):
-            p = DATA_INTERIM / f"{name}.parquet"
-            (frame if len(frame) else pd.DataFrame(columns=["session_id"])).to_parquet(p, index=False)
-            run.wrote(p, rows=len(frame))
-
-        coverage = (plans.groupby("source")
-                    .agg(units=("text", "size"), sessions=("session_id", "nunique"))
-                    .reset_index() if len(plans) else
-                    pd.DataFrame(columns=["source", "units", "sessions"]))
         both = 0
         if len(plans) and plans.source.nunique() > 1:
             by = plans.groupby("source").session_id.apply(set)
-            if "structured" in by and "prose" in by:
-                both = len(by["structured"] & by["prose"])
-        stats = {"n_sessions": int(df.session_id.nunique()),
-                 "n_spans": int(len(spans)),
+            both = len(by.get("structured", set()) & by.get("prose", set()))
+        stats = {"n_sessions": int(df.session_id.nunique()), "n_spans": int(len(spans)), "segmentation": seg,
                  "n_plan_units": int(len(plans)), "n_claim_units": int(len(claims)),
-                 "sessions_with_both_sources": both,
-                 "span_roles": spans.span_role.value_counts().to_dict(),
-                 "llm": llm_stats}
-        save_csv(spans.span_role.value_counts().rename_axis("span_role")
-                 .reset_index(name="n"), OUT.csv("span_counts.csv"), run)
-        if len(coverage):
-            save_csv(coverage, OUT.csv("plan_source_coverage.csv"), run)
-        man = run_manifest(run, cfg, inputs=[src])
-        save_json(stats, OUT.json("extraction_stats.json"), run, manifest=man)
-        save_txt(build_txt(spans, plans, claims, coverage, stats, args),
-                 OUT.txt("extraction_report.txt"), run)
-        st.detail("parquet + csv + json + txt")
+                 "n_structured_raw": int(len(raw)), "n_structured_dedup": int(len(dedup)),
+                 "sessions_with_both_sources": both, "n_spans_attempted": n_attempted, "n_spans_unparseable": n_bad,
+                 "dry_run_estimate": plan_est.as_dict() if plan_est else None, "llm": llm_stats,
+                 "structured_tools": counts.to_dict("records"), "payload_examples": payload_examples(df, seed)}
+        if not args.dry_run:
+            DATA_INTERIM.mkdir(parents=True, exist_ok=True)
+            for name, frame in (("narrative_spans_v2", spans), ("plan_units_v2", plans), ("claim_units_v2", claims)):
+                p = DATA_INTERIM / f"{name}.parquet"
+                (frame if len(frame) else pd.DataFrame(columns=["session_id"])).to_parquet(p, index=False)
+                run.wrote(p, rows=len(frame))
+            save_csv(spans.span_role.value_counts().rename_axis("span_role").reset_index(name="n"),
+                     OUT.csv("span_counts_v2.csv"), run)
+            save_csv(counts, OUT.csv("structured_tool_counts.csv"), run)
+        name = "extraction_dry_run.json" if args.dry_run else "extraction_stats_v2.json"
+        save_json(stats, OUT.json(name), run, manifest=run_manifest(run, cfg, inputs=[src]))
+        if not args.dry_run:
+            save_txt(build_txt(seg, counts, plans, claims, stats), OUT.txt("extraction_report_v2.txt"), run)
+        st.detail("done")
 
-    run.summary({
-        "sessions": int(df.session_id.nunique()),
-        "prospective spans": int((spans.span_role == "prospective").sum()),
-        "retrospective spans": int((spans.span_role == "retrospective").sum()),
-        "plan units": len(plans),
-        "claim units": len(claims),
-        "sessions with both plan sources": both,
-        "cache hit rate": f"{llm_stats['cache_hit_rate']:.0%}" if llm_stats else "n/a",
-    })
+    run.summary({"sessions": int(df.session_id.nunique()), "spans changed by D7": seg["spans changed by D7"],
+                 "structured units raw": len(raw), "structured units dedup": len(dedup),
+                 "plan units": len(plans), "claim units": len(claims),
+                 "uncached prompts": plan_est.n_uncached if plan_est else "n/a"})
     run.done()
     return 0
 
