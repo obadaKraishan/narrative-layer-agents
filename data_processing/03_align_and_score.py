@@ -16,9 +16,9 @@ import pandas as pd  # noqa: E402
 from src.action_types import PATH_RE, text_type  # noqa: E402
 from src.config import load_config                              # noqa: E402
 from src.coverage import (                                      # noqa: E402
-    build_log, collision_share, corrected_one_to_one, floor, one_to_many, report_checks,
+    build_log, collision_share, corrected_one_to_one, floor, one_to_many, report_checks, strict_matches,
 )
-from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
+from src.io_utils import redact_paths, run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.llm_client import LLMClient, LLMError                  # noqa: E402
 from src.logging_utils import fmt_int, start_run                # noqa: E402
 from src.measures import Spec, Tables, compute                  # noqa: E402
@@ -418,7 +418,7 @@ def score_sessions(actions, cal, sample, reports):
     """Per-session omission under each matcher, plus claim and action coverage rows."""
     groups = {s: g for s, g in actions.groupby("session_id", sort=False)}
     by_c = {s: g.sort_values("claim_index") for s, g in cal.groupby("session_id", sort=False)}
-    sess, claim_rows, act_rows = [], [], []
+    sess, claim_rows, act_rows, match_rows = [], [], [], []
     for sid in sample:
         g = groups[sid]
         n = len(g)
@@ -433,6 +433,9 @@ def score_sessions(actions, cal, sample, reports):
         if n_claims:
             fixed = corrected_one_to_one(c, log)
             strict, lenient = one_to_many(c, log)
+            for m in strict_matches(c, log):
+                cr = c.iloc[m["claim_pos"]]
+                match_rows.append({"session_id": sid, "claim_index": int(cr.claim_index), **m})
         cov = {"1to1": np.zeros(n, bool), "strict": np.zeros(n, bool), "lenient": np.zeros(n, bool)}
         for i in fixed:
             if i is not None and i in pos_of:
@@ -462,7 +465,38 @@ def score_sessions(actions, cal, sample, reports):
                                       "covered_1to1": cov["1to1"], "covered_strict": cov["strict"],
                                       "covered_lenient": cov["lenient"]}))
     acts = pd.concat(act_rows, ignore_index=True) if act_rows else pd.DataFrame()
-    return pd.DataFrame(sess), pd.DataFrame(claim_rows), acts
+    return pd.DataFrame(sess), pd.DataFrame(claim_rows), acts, pd.DataFrame(match_rows)
+
+
+def strict_rule_table(matches: pd.DataFrame) -> pd.DataFrame:
+    """Claim-action pairs each target rule contributes to the strict bound, and those it alone explains."""
+    cols = ["rule", "pairs", "pairs_only_this_rule", "tokens"]
+    if not len(matches):
+        return pd.DataFrame(columns=cols)
+    pair = ["session_id", "claim_index", "action_index"]
+    rules_per_pair = matches.groupby(pair).rule.agg(lambda r: frozenset(r))
+    rows = []
+    for rule, g in matches.groupby("rule"):
+        pairs = g[pair].drop_duplicates()
+        only = sum(1 for k in map(tuple, pairs.values) if rules_per_pair.loc[k] == frozenset([rule]))
+        rows.append({"rule": rule, "pairs": len(pairs), "pairs_only_this_rule": only, "tokens": g.token.nunique()})
+    rows.append({"rule": "any", "pairs": len(rules_per_pair), "pairs_only_this_rule": len(rules_per_pair),
+                 "tokens": matches.token.nunique()})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def strict_match_sample(matches: pd.DataFrame, cal: pd.DataFrame, actions: pd.DataFrame, seed: int,
+                        n: int = 20) -> pd.DataFrame:
+    if not len(matches):
+        return pd.DataFrame()
+    pick = matches.drop_duplicates(["session_id", "claim_index", "action_index"]).sample(
+        min(n, len(matches)), random_state=seed)
+    pick = pick.merge(cal[["session_id", "claim_index", "text"]], on=["session_id", "claim_index"], how="left")
+    pick = pick.merge(actions[["session_id", "action_index", "fine_type", "target"]],
+                      on=["session_id", "action_index"], how="left")
+    pick["claim_text"] = pick.text.map(lambda t: redact_paths(str(t))[:200])
+    pick["action_target"] = pick.target.map(lambda t: redact_paths(str(t))[:160])
+    return pick[["claim_index", "action_index", "token", "rule", "fine_type", "claim_text", "action_target"]]
 
 
 def matcher_diagnostics(cal, sess) -> dict:
@@ -530,11 +564,13 @@ def corrected_main(args, cfg, run) -> int:
         return 0
 
     with run.step("scoring claims against actions") as st:
-        sess, claim_rows, act_cov = score_sessions(actions, cal, sample, reports)
+        sess, claim_rows, act_cov, matches = score_sessions(actions, cal, sample, reports)
         out_cal = cal.merge(claim_rows, on=["session_id", "claim_index"], how="left")
         adj = out_cal.match_method.astype(str)
         out_cal["supported_strict"] = out_cal.supported.astype(bool) & (adj != "llm_partial")
         diag = matcher_diagnostics(cal, sess)
+        rules = strict_rule_table(matches)
+        diag["strict_target_rules"] = rules.to_dict("records")
         st.detail(f"{fmt_int(len(sess))} sessions scored")
 
     with run.step("divergence and repair") as st:
@@ -561,6 +597,9 @@ def corrected_main(args, cfg, run) -> int:
             run.wrote(path, rows=len(frame))
         methods = method_table(cal)
         save_csv(methods, OUT.csv("match_method_shares.csv"), run)
+        save_csv(rules, OUT.csv("strict_target_rules.csv"), run)
+        save_csv(strict_match_sample(matches, out_cal, actions, args.seed or cfg.run.seed),
+                 OUT.csv("strict_match_sample_20.csv"), run)
         stats = {"n_sessions_scored": len(table), "n_claims": len(out_cal),
                  "omission_sample": len(sample), "zero_claim_reports": int(sess.zero_claim_report.sum()),
                  "diagnostics": diag, "match_methods": methods.to_dict("records")}

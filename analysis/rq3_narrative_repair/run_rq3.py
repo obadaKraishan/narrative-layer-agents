@@ -17,7 +17,7 @@ from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import fmt_int, start_run                    # noqa: E402
 from src.paths import DATA_PROCESSED, Outputs, rel                  # noqa: E402
-from src.plotting import binned_relationship, hist, repair_by_bin, save, save_bundle, style  # noqa: E402
+from src.plotting import binned_relationship, fixed_bins, hist, repair_by_bin, save, save_bundle, style  # noqa: E402
 from src.stats_utils import (                                       # noqa: E402
     bootstrap_ci, coef_table, describe, icc, ols_clustered, spearman,
 )
@@ -143,6 +143,23 @@ def main() -> int:
         save_bundle(f, "fig_repair_violins", OUT, cfg, run, d[["session_id", "divergence", "repair"]],
                     {"n": int(len(d)), "bins": by_bin.to_dict("records"), "alt": alt})
         figs.append({"number": "3", "caption": "Repair index across bins of time-aligned divergence.", "alt": alt})
+        for col, tag in (("divergence", "time_aligned"), ("div_pooled", "pooled")):
+            if col not in d:
+                continue
+            f, alt = repair_by_bin(d.assign(_x=d[col]), "_x", "repair", f"Divergence ({tag.replace('_', '-')})",
+                                   "Repair index", cfg=cfg, fixed=True)
+            idx, names = fixed_bins(d[col])
+            tab = (d.assign(bin=idx.map(dict(enumerate(names)))).groupby("bin", sort=False)
+                   .agg(n=("repair", "size"), median=("repair", "median"), mean=("repair", "mean"),
+                        q1=("repair", lambda v: float(np.percentile(v, 25))),
+                        q3=("repair", lambda v: float(np.percentile(v, 75)))).reindex(names).reset_index())
+            save_bundle(f, f"fig_repair_violins_paper_bins_{tag}", OUT, cfg, run,
+                        d[["session_id", col, "repair"]], {"n": int(len(d)), "bins": tab.to_dict("records"), "alt": alt,
+                                                           "x": col, "fitted_line": False})
+            figs.append({"number": str(len(figs) + 1),
+                         "caption": f"Repair index in the submitted figure's divergence bins ({tag.replace('_', '-')} "
+                                    "divergence). Dots mark medians and bars the interquartile range; no line is fitted.",
+                         "alt": alt})
         if "reconstruction_f1" in d and d.reconstruction_f1.notna().any():
             f, alt = binned_relationship(d, "divergence", "reconstruction_f1", "Divergence", "Reconstruction $F_1$",
                                          cfg=cfg, ref=None)

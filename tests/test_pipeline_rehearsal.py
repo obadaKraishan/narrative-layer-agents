@@ -40,7 +40,8 @@ def test_repair_cannot_be_positive_at_zero_pooled_divergence(run):
 
 def test_waterfall_has_every_step(run):
     w = pd.read_csv(out(run, "analysis/robustness/outputs/csv/waterfall.csv"))
-    assert len(w) == 9 and w.step.iloc[-1].startswith("8")
+    assert len(w) == 10 and w.step.iloc[-1].startswith("8")
+    assert w.step.str.startswith("2a").sum() == 1 and w.step.str.startswith("2b").sum() == 1
 
 
 def test_baseline_step_equals_the_original_table(run):
@@ -65,11 +66,22 @@ def test_sample_disjointness_and_sizes(run):
     assert set(s["T2"].session_id) <= set(s["T1"].session_id)
     other = set(s["T1"].session_id) | set(s["T2"].session_id) | set(s["T3"].session_id)
     assert not set(s["T4"].session_id) & other
-    assert len(s["T3"]) == 110 and s["T3"].overlap.sum() == 30
+    assert len(s["T3"]) == 60 and s["T3"].overlap.sum() == 20
+    assert len(s["T1"]) == 30 and len(s["T2"]) == 20 and len(s["T4"]) == 30
+    t6 = pd.read_csv(run["coding"] / "samples" / "T6_sample.csv")
+    assert t6.source.value_counts().to_dict() == {"structured": 50, "prose": 50} and t6.overlap.sum() == 30
+    assert "text" not in t6
+
+
+def test_coder_folders_and_zips(run):
+    for coder in ("C1", "C2"):
+        d = run["coding"] / f"for_{coder}"
+        assert (d / "HOW_TO_CODE.txt").exists() and (run["coding"] / f"coding_{coder}.zip").exists()
+        assert sorted(f.name for f in d.glob("*.html")) == [f"{t}_{coder}.html" for t in ("T1", "T2", "T3", "T4", "T6")]
 
 
 def test_html_tools_are_self_contained(run):
-    html = (run["coding"] / "T2_C2.html").read_text()
+    html = (run["coding"] / "for_C2" / "T2_C2.html").read_text()
     assert "http://" not in html.replace("http://www.w3.org", "") and "https://" not in html
     assert "<script src" not in html and "ses_" not in html
 

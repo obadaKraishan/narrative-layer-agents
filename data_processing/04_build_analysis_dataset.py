@@ -92,6 +92,9 @@ def reconciliation(s, df, actions, spans_exists: bool) -> dict:
         if "agent" in s else {}
     out["distinct_models"] = sorted(str(m) for m in actions.model.dropna().unique()) if "model" in actions else []
     out["n_distinct_models"] = len(out["distinct_models"])
+    if "model" in actions:
+        per = actions.dropna(subset=["model"]).groupby("model").session_id.nunique().sort_values(ascending=False)
+        out["sessions_per_model"] = {str(k): int(v) for k, v in per.items()}
     return out
 
 
@@ -278,6 +281,7 @@ def main() -> int:
         retro = (spans[(spans.span_role == "retrospective") & (spans.n_chars >= 20)].session_id
                  if len(spans) else pd.Series(dtype=object))
         df["has_self_report"] = df.session_id.isin(set(retro))
+        df["omission_defined"] = df.omission_1to1.notna() if "omission_1to1" in df else False
         with_log = df.n_actions_total.notna()
         cascade = [
             ("sessions in corpus", len(s), "SWE-chat sessions.parquet"),
@@ -316,6 +320,10 @@ def main() -> int:
                 corr = float(pair.corr().iloc[0, 1])
 
         recon = reconciliation(s, df, actions, spans_p.exists())
+        scored = set(align.session_id[align.omission_1to1.notna()]) if "omission_1to1" in align else set()
+        recon["self_report_sessions_not_in_sessions_table"] = len(scored - set(s.session_id))
+        recon["omission_sample_before_join"] = len(scored)
+        recon["omission_sample_after_join"] = int(df.omission_defined.sum())
         save_json(recon, OUT.json("reconciliation_v2.json"), run, manifest=run_manifest(run, cfg, inputs=[sess_src]))
         save_csv(pd.DataFrame([{"agent": k, **v} for k, v in recon["agents"].items()]),
                  OUT.csv("agent_shares_v2.csv"), run)

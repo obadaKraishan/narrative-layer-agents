@@ -49,7 +49,9 @@ def stratum(d: pd.DataFrame, name: str) -> dict:
     div = d[d.divergence.notna()]
     return {"scaffold": name, "n": len(d), "n_omission": len(om), "omission_1to1": om.omission_1to1.mean(),
             "omission_strict": om.omission_strict.mean(), "omission_lenient": om.omission_lenient.mean(),
+            "omission_j1": om.omission_j1.mean() if "omission_j1" in om else np.nan,
             "omission_episode_strict": om.omission_episode_strict.mean(),
+            "oversight_recall": d.oversight_recall.mean() if "oversight_recall" in d else np.nan,
             "n_recoverability": int(d.reconstruction_f1.notna().sum()) if "reconstruction_f1" in d else 0,
             "recoverability": d.reconstruction_f1.mean() if "reconstruction_f1" in d else np.nan,
             "n_divergence": len(div), "divergence": div.divergence.mean(),
@@ -83,7 +85,13 @@ def main() -> int:
         run.fail(f"{rel(sp)} not found", "python data_processing/04_build_analysis_dataset.py")
 
     with run.step("loading", total=5) as st:
-        d = pd.read_csv(sp)
+        d = pd.read_csv(sp, low_memory=False)
+        for extra in ("j1_sessions", "j2_answers"):
+            ep = DATA_PROCESSED / f"{extra}.parquet"
+            if ep.exists():
+                e = pd.read_parquet(ep)
+                d = d.merge(e[[c for c in e if c == "session_id" or c.startswith(("omission", "oversight"))]],
+                            on="session_id", how="left")
         d["is_claude_code"] = (d.agent == CLAUDE_CODE).astype(int)
         d["family"] = d.model.map(family) if "model" in d else None
         st.detail(f"{fmt_int(len(d))} sessions")
@@ -133,8 +141,12 @@ def main() -> int:
             t = fit.term("divergence_z")
             tests.append({"contrast": "divergence -> later_human_edit", "family": "logistic, per SD", "n": fit.n,
                           **equivalence(float(t["b"]), float(t["se"]), SESOI_LN_OR, "log")})
-        for y, label in (("omission_strict", "omission ~ later_human_edit"),
-                         ("reconstruction_f1", "recoverability ~ later_human_edit")):
+        for y, label in (("omission_1to1", "omission (one-to-one) ~ later_human_edit"),
+                         ("omission_strict", "omission (strict) ~ later_human_edit"),
+                         ("omission_lenient", "omission (lenient) ~ later_human_edit"),
+                         ("omission_j1", "omission (J1) ~ later_human_edit"),
+                         ("reconstruction_f1", "recoverability ~ later_human_edit"),
+                         ("oversight_recall", "oversight recall (J2) ~ later_human_edit")):
             if y in d and d[y].notna().sum() > 30 and d[OUTCOME].nunique() > 1:
                 tests.append(std_ols(d, y, OUTCOME, [c for c in covs if d[c].notna().any()], label))
         if "reconstruction_f1" in d:
@@ -144,7 +156,9 @@ def main() -> int:
                 tests.append({"contrast": "recoverability ~ divergence", "family": "correlation", "n": len(c),
                               **equivalence(float(np.arctanh(rv)), float(1 / np.sqrt(len(c) - 3)),
                                             float(np.arctanh(0.10)), "fisher")})
-        for y, label in (("omission_strict", "scaffold: omission"), ("reconstruction_f1", "scaffold: recoverability"),
+        for y, label in (("omission_strict", "scaffold: omission (strict)"),
+                         ("omission_lenient", "scaffold: omission (lenient)"), ("omission_j1", "scaffold: omission (J1)"),
+                         ("reconstruction_f1", "scaffold: recoverability"),
                          ("divergence", "scaffold: divergence"), ("repair", "scaffold: repair")):
             if y in d and d[y].notna().sum() > 30 and d.is_claude_code.nunique() > 1:
                 tests.append(std_ols(d, y, "is_claude_code", [], label))
@@ -164,7 +178,7 @@ def main() -> int:
                    "interactions": inter, "structured_plans_by_scaffold": plan_sources, "equivalence": tests},
                   OUT.json("scaffold_and_equivalence.json"), run, manifest=run_manifest(run, cfg, inputs=[sp]))
         L = ["=" * 78, "  SCAFFOLD STRATA AND EQUIVALENCE TESTS", "=" * 78, ""]
-        L += [f"  {t['contrast']:<38} n={t['n']:>6,} est={t['estimate']:+.3f} "
+        L += [f"  {t['contrast']:<44} n={t['n']:>6,} est={t['estimate']:+.3f} "
               f"90% CI [{t['ci90'][0]:+.3f}, {t['ci90'][1]:+.3f}]  {t['label']}" for t in tests]
         save_txt("\n".join(L), OUT.txt("scaffold_and_equivalence_report.txt"), run)
         st.detail("csv + json + txt + figure")

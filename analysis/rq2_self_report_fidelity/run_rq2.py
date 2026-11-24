@@ -30,13 +30,19 @@ from src.stats_utils import (                                       # noqa: E402
 )
 
 OUT = Outputs(__file__)
-MEASURES = ["omission_1to1", "omission_strict", "omission_lenient", "commission_rate", "verifiable_share"]
+MEASURES = ["omission_1to1", "omission_strict", "omission_lenient", "omission_j1", "commission_rate", "verifiable_share"]
 VARIANTS = [("one-to-one, action", "omission_1to1"), ("strict, action", "omission_strict"),
-            ("lenient, action", "omission_lenient"), ("strict, episode", "omission_episode_strict"),
-            ("lenient, episode", "omission_episode_lenient"), ("strict, directory episode", "omission_episode2_strict"),
+            ("lenient, action", "omission_lenient"), ("J1 model matcher, action", "omission_j1"),
+            ("strict, episode", "omission_episode_strict"), ("lenient, episode", "omission_episode_lenient"),
+            ("J1 model matcher, episode", "omission_episode_j1"),
+            ("strict, directory episode", "omission_episode2_strict"),
             ("lenient, directory episode", "omission_episode2_lenient"),
-            ("one-to-one, episode", "omission_episode_1to1")]
-COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient"}
+            ("J1 model matcher, directory episode", "omission_episode2_j1"),
+            ("one-to-one, episode", "omission_episode_1to1"),
+            ("J1, every claim covers (sensitivity), action", "omission_j1_all_claims")]
+MODEL_OUTCOMES = ["omission_1to1", "omission_strict", "omission_lenient", "omission_j1"]
+COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient",
+              "j1": "covered_j1"}
 
 
 def parse_args():
@@ -55,12 +61,13 @@ def parse_args():
 def breakdowns(cov: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Action-level uncovered rates by fine type, and session-level any-covered rates."""
     action_rows, session_rows = [], []
+    cover = {k: v for k, v in COVER_COLS.items() if v in cov}
     fine_sets = [(k, [k]) for k in FINE_TO_COARSE] + [("consequential", list(CONSEQUENTIAL))]
     for label, types in fine_sets:
         sub = cov[cov.fine_type.isin(types)]
         if not len(sub):
             continue
-        for name, col in COVER_COLS.items():
+        for name, col in cover.items():
             action_rows.append({"fine_type": label, "matcher": name, "n_actions": len(sub),
                                 "p_uncovered": float(1 - sub[col].mean())})
             none = sub.groupby("session_id")[col].any().eq(False)
@@ -68,7 +75,7 @@ def breakdowns(cov: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
                                  "p_no_action_covered": float(none.mean())})
     irr = cov[cov.irreversible.astype(bool)]
     if len(irr):
-        for name, col in COVER_COLS.items():
+        for name, col in cover.items():
             action_rows.append({"fine_type": "irreversible", "matcher": name, "n_actions": len(irr),
                                 "p_uncovered": float(1 - irr[col].mean())})
             none = irr.groupby("session_id")[col].any().eq(False)
@@ -151,8 +158,14 @@ def main() -> int:
             run.fail(f"{rel(p)} not found", "python data_processing/04_build_analysis_dataset.py")
 
     with run.step("loading", total=6) as st:
-        sess = pd.read_csv(sp)
-        claims = pd.read_csv(cp)
+        sess = pd.read_csv(sp, low_memory=False)
+        claims = pd.read_csv(cp, low_memory=False)
+        for extra in ("j1_sessions", "j2_answers"):
+            ep = DATA_PROCESSED / f"{extra}.parquet"
+            if ep.exists():
+                e = pd.read_parquet(ep)
+                keep = [c for c in e if c == "session_id" or c.startswith(("omission", "oversight", "j2_file"))]
+                sess = sess.merge(e[keep], on="session_id", how="left")
         scored = sess[sess.omission_1to1.notna()].copy()
         st.detail(f"{fmt_int(len(scored))} sessions, {fmt_int(len(claims))} claims")
     if not len(claims):
@@ -217,12 +230,18 @@ def main() -> int:
                        action="Non-parametric contrasts reported alongside the models.")
 
         d = scored.dropna(subset=[args.outcome]) if args.outcome in scored else pd.DataFrame()
+        variant_fits = []
         if len(d) > 30:
             covs = [c for c in ("turn_count", "n_actions_total", "n_claims")
                     if c in d and d[c].notna().any()]
             f_om = ols_clustered(
                 "omission_1to1 ~ " + " + ".join([args.outcome] + covs), d,
                 "repo_id", "omission ~ outcome + covariates")
+            for y in MODEL_OUTCOMES:
+                if y in d and d[y].notna().sum() > 30:
+                    fy = ols_clustered(f"{y} ~ " + " + ".join([args.outcome] + covs), d.dropna(subset=[y]),
+                                       "repo_id", f"{y} ~ outcome + covariates")
+                    variant_fits.append({"outcome_measure": y, "n": fy.n, **fy.term(args.outcome)})
             f_cm = ols_clustered(
                 "commission_rate ~ " + " + ".join([args.outcome] + covs),
                 d.dropna(subset=["commission_rate"]), "repo_id",
@@ -302,6 +321,10 @@ def main() -> int:
                        "median_excess": float(scored.omission_excess.median()),
                        "zero_claim_reports": int(scored.zero_claim_report.astype(bool).sum())}
         cov = pd.read_parquet(DATA_PROCESSED / "coverage_v2.parquet")
+        j1c = DATA_PROCESSED / "j1_coverage.parquet"
+        if j1c.exists():
+            cov = cov.merge(pd.read_parquet(j1c)[["session_id", "action_index", "covered_j1"]],
+                            on=["session_id", "action_index"], how="left")
         by_fine, by_session = breakdowns(cov)
         scored["length_tercile"] = pd.qcut(scored.n_actions.rank(method="first"), 3,
                                            labels=["short", "medium", "long"])
@@ -347,6 +370,16 @@ def main() -> int:
                                   "recoverability ~ outcome + covariates")
             fits.append(f_rec)
             results["recoverability_by_outcome"] = f_rec.term(args.outcome)
+        if "oversight_recall" in scored and args.outcome in scored and scored.oversight_recall.notna().sum() > 30:
+            covs = [c for c in ("turn_count", "n_actions_total", "n_claims") if c in scored and scored[c].notna().any()]
+            f_ov = ols_clustered("oversight_recall ~ " + " + ".join([args.outcome] + covs),
+                                 scored.dropna(subset=["oversight_recall", args.outcome]), "repo_id",
+                                 "oversight recall (J2) ~ outcome + covariates")
+            fits.append(f_ov)
+            results["oversight_recall_by_outcome"] = f_ov.term(args.outcome)
+            results["oversight_recall"] = {"n": int(scored.oversight_recall.notna().sum()),
+                                           "mean": float(scored.oversight_recall.mean()),
+                                           "median": float(scored.oversight_recall.median())}
         st.detail(f"{len(rescored)} sessions rescored")
 
     with run.step("figures and outputs") as st:
@@ -399,6 +432,7 @@ def main() -> int:
 
         save_csv(pd.DataFrame(desc), OUT.csv("rq2_descriptives_v2.csv"), run)
         save_csv(variants, OUT.csv("rq2_omission_variants.csv"), run)
+        save_csv(pd.DataFrame(variant_fits), OUT.csv("rq2_omission_by_later_edit_variants.csv"), run)
         save_csv(by_fine, OUT.csv("rq2_omission_by_fine_type.csv"), run)
         save_csv(by_session, OUT.csv("rq2_session_level_type_omission.csv"), run)
         save_csv(terc, OUT.csv("rq2_omission_by_length_tercile.csv"), run)
@@ -411,6 +445,7 @@ def main() -> int:
             save_csv(pd.DataFrame([r for f in fits for r in coef_table(f)]),
                      OUT.csv("rq2_model_coefficients_v2.csv"), run)
         save_json({"n_sessions": len(scored), "n_claims": len(claims), "floor": floor_stats,
+                   "omission_by_later_edit_variants": variant_fits,
                    "report_checks": checks, "recoverability": recov,
                    "descriptives": desc, "icc": i, "results": results,
                    "supported_rate": float(claims.supported.mean()),

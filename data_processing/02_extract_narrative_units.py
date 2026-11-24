@@ -85,7 +85,7 @@ def parse_units(usable, results, kind: str, run) -> tuple[pd.DataFrame, int]:
 
 
 def payload_examples(df: pd.DataFrame, seed: int) -> list[dict]:
-    t = df[df.tool_name.isin(STRUCTURED_TOOLS)]
+    t = df[df.tool_name.isin(STRUCTURED_TOOLS) & (df.turn_type == "tool_use")]
     rows = []
     for tool, g in t.groupby("tool_name"):
         for _, r in g.sample(min(3, len(g)), random_state=seed).iterrows():
@@ -99,8 +99,11 @@ def payload_examples(df: pd.DataFrame, seed: int) -> list[dict]:
 
 
 def tool_counts(df: pd.DataFrame, raw: pd.DataFrame, dedup: pd.DataFrame) -> pd.DataFrame:
-    t = df[df.tool_name.isin(STRUCTURED_TOOLS)]
+    rows = df[df.tool_name.isin(STRUCTURED_TOOLS)]
+    t = rows[rows.turn_type == "tool_use"]
     calls = t.groupby("tool_name").agg(calls=("session_id", "size"), sessions=("session_id", "nunique"))
+    calls["rows_incl_results"] = rows.groupby("tool_name").size()
+    calls["sessions_with_units_raw"] = raw.groupby("tool_name").session_id.nunique()
     calls["units_raw"] = raw.groupby("tool_name").size()
     calls["units_dedup"] = dedup.groupby("tool_name").size()
     calls["revised"] = dedup[dedup.revised].groupby("tool_name").size()
@@ -112,9 +115,10 @@ def build_txt(seg, counts, plans, claims, stats) -> str:
     L = ["=" * W, "  NARRATIVE EXTRACTION REPORT", "=" * W, "", "-" * W, "SEGMENTATION", "-" * W]
     L += [f"  {k:<40} {fmt_int(v):>9}" for k, v in seg.items()]
     L += ["", "-" * W, "STRUCTURED PLAN TOOLS", "-" * W,
-          f"  {'tool':<14}{'calls':>8}{'sessions':>10}{'raw':>9}{'dedup':>9}{'revised':>9}"]
-    L += [f"  {r.tool_name:<14}{r.calls:>8,}{r.sessions:>10,}{r.units_raw:>9,}{r.units_dedup:>9,}{r.revised:>9,}"
-          for r in counts.itertuples()]
+          f"  {'tool':<14}{'calls':>8}{'rows':>8}{'sessions':>10}{'raw':>9}{'dedup':>9}{'revised':>9}"]
+    L += [f"  {r.tool_name:<14}{r.calls:>8,}{r.rows_incl_results:>8,}{r.sessions:>10,}{r.units_raw:>9,}"
+          f"{r.units_dedup:>9,}{r.revised:>9,}" for r in counts.itertuples()]
+    L += ["  calls are tool_use rows; rows also count the tool_result row each call produces"]
     L += ["", "-" * W, "UNITS", "-" * W, f"  plan units    {len(plans):>9,}", f"  claim units   {len(claims):>9,}"]
     if len(claims) and "claim_type" in claims:
         L += [f"     {str(k):<12} {fmt_int(n):>8}" for k, n in claims.claim_type.value_counts(dropna=False).items()]

@@ -13,13 +13,14 @@ import numpy as np
 import pandas as pd
 
 from src.action_types import (
-    fine_text_type, render_phrase, text_target, text_type, text_type_inflected, text_type_rq3,
+    fine_text_type, fine_text_type_leftmost, render_phrase, text_target, text_type, text_type_inflected,
+    text_type_leftmost, text_type_rq3,
 )
 from src.coverage import build_log, corrected_one_to_one
 from src.sequences import Encoder, batch_lcs, multiset_overlap, ratcliff_length
 from src.stats_utils import ols_clustered, spearman
 
-__all__ = ["Spec", "Tables", "Sequences", "SCHEMES", "EXPLORATORY", "WATERFALL", "build_sequences",
+__all__ = ["Spec", "Tables", "Sequences", "SCHEMES", "EXPLORATORY", "WATERFALL", "build_sequences", "coarse_mapper",
            "compute", "omission_one_to_one", "null_distribution", "null_summary", "waterfall_row",
            "plan_table", "session_repo", "load_tables", "fit_block"]
 
@@ -41,26 +42,34 @@ class Spec:
     source: str = "all"
     text_log: bool = False
     past_phrases: bool = False
+    leftmost_mapper: bool = True
 
 
-_BASE = Spec(False, False, False, False, False, False, False, False)
-WATERFALL: list[tuple[str, Spec]] = [
-    ("0 baseline (paper definitions)", _BASE),
-    ("1 exact LCS", replace(_BASE, exact_lcs=True)),
-    ("2 unified text typing", replace(_BASE, exact_lcs=True, unified_text=True)),
-    ("3 segmentation fix", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True)),
-    ("4 structured-plan deduplication", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True,
-                                                dedup=True)),
-    ("5 omission sample fix", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True, dedup=True,
-                                      omission_fix=True)),
-    ("6 one-to-one matcher fixes", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True, dedup=True,
-                                           omission_fix=True, matcher_fix=True)),
-    ("7 shell-aware log types", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True, dedup=True,
-                                        omission_fix=True, matcher_fix=True, shell_aware=True)),
-    ("8 time-aligned divergence", replace(_BASE, exact_lcs=True, unified_text=True, seg_fix=True, dedup=True,
-                                          omission_fix=True, matcher_fix=True, shell_aware=True,
-                                          time_aligned=True)),
-]
+def coarse_mapper(spec: Spec):
+    return text_type_leftmost if spec.leftmost_mapper else text_type
+
+
+_BASE = Spec(False, False, False, False, False, False, False, False, leftmost_mapper=False)
+_STEPS = [("1 exact LCS", {"exact_lcs": True}),
+          ("2a unified text typing (legacy mapper)", {"unified_text": True}),
+          ("2b primary text mapper (inflected, leftmost cue)", {"leftmost_mapper": True}),
+          ("3 segmentation fix", {"seg_fix": True}),
+          ("4 structured-plan deduplication", {"dedup": True}),
+          ("5 omission sample fix", {"omission_fix": True}),
+          ("6 one-to-one matcher fixes", {"matcher_fix": True}),
+          ("7 shell-aware log types", {"shell_aware": True}),
+          ("8 time-aligned divergence", {"time_aligned": True})]
+
+
+def _cumulative() -> list[tuple[str, Spec]]:
+    out, spec = [("0 baseline (paper definitions)", _BASE)], _BASE
+    for label, change in _STEPS:
+        spec = replace(spec, **change)
+        out.append((label, spec))
+    return out
+
+
+WATERFALL: list[tuple[str, Spec]] = _cumulative()
 
 
 @dataclass
@@ -126,18 +135,22 @@ def plan_table(t: Tables, spec: Spec) -> pd.DataFrame:
     return base.sort_values(["session_id", "turn_number", "unit_index"], kind="mergesort")
 
 
-def _text_labels(text: pd.Series, scheme: str, rq3: bool = False) -> list[str]:
-    if scheme in ("fine", "fine_target"):
-        return [fine_text_type(x) for x in text]
-    if scheme == "shell6_inflected":
+def _text_labels(text: pd.Series, spec: Spec, rq3: bool = False) -> list[str]:
+    if spec.scheme in ("fine", "fine_target"):
+        fn = fine_text_type_leftmost if spec.leftmost_mapper else fine_text_type
+        return [fn(x) for x in text]
+    if spec.scheme == "shell6_inflected":
         return [text_type_inflected(x) for x in text]
-    mapper = text_type_rq3 if rq3 else text_type
-    return [mapper(x) for x in text]
+    if rq3:
+        return [text_type_rq3(x) for x in text]
+    fn = text_type if spec.scheme == "orig6" else coarse_mapper(spec)
+    return [fn(x) for x in text]
 
 
 def _log_labels(actions: pd.DataFrame, spec: Spec) -> list[str]:
     if spec.text_log:
-        return [text_type(render_phrase(f, b if isinstance(b, str) else None, spec.past_phrases))
+        fn = coarse_mapper(spec)
+        return [fn(render_phrase(f, b if isinstance(b, str) else None, spec.past_phrases))
                 for f, b in zip(actions.fine_type, actions.action_basename)]
     if spec.scheme == "orig6" or not spec.shell_aware:
         return list(actions.action_type.astype(str))
@@ -160,8 +173,9 @@ def build_sequences(t: Tables, spec: Spec) -> Sequences:
     if "claim_index" in claims:
         claims = claims.sort_values(["session_id", "claim_index"], kind="mergesort")
     if spec.scheme == "shell6_no_other":
-        plans = plans[[x != "other" for x in map(text_type, plans.text)]]
-        claims = claims[[x != "other" for x in map(text_type, claims.text)]]
+        fn = coarse_mapper(spec)
+        plans = plans[[x != "other" for x in map(fn, plans.text)]]
+        claims = claims[[x != "other" for x in map(fn, claims.text)]]
     sids = np.array(sorted(set(plans.session_id) & set(actions.session_id)), dtype=object)
     plans = plans[plans.session_id.isin(sids)]
     actions = actions[actions.session_id.isin(sids)]
@@ -170,8 +184,8 @@ def build_sequences(t: Tables, spec: Spec) -> Sequences:
     use_targets = spec.scheme == "fine_target"
 
     o_p, p_off = _flat(plans, sids)
-    p_div = tok(_text_labels(plans.text, spec.scheme))[o_p]
-    p_rep = (tok(_text_labels(plans.text, spec.scheme, rq3=True))[o_p]
+    p_div = tok(_text_labels(plans.text, spec))[o_p]
+    p_rep = (tok(_text_labels(plans.text, spec, rq3=True))[o_p]
              if not spec.unified_text else p_div)
     p_t = tgt([text_target(x) if use_targets else None for x in plans.text])[o_p]
     p_turn = plans.turn_number.to_numpy(dtype=np.int64)[o_p]
@@ -183,7 +197,7 @@ def build_sequences(t: Tables, spec: Spec) -> Sequences:
     l_turn = actions.turn_number.to_numpy(dtype=np.int64)[o_l]
 
     o_r, r_off = _flat(claims, sids)
-    r = tok(_text_labels(claims.text, spec.scheme))[o_r]
+    r = tok(_text_labels(claims.text, spec))[o_r]
     r_t = tgt([text_target(x) if use_targets else None for x in claims.text])[o_r]
     return Sequences(sids, r, r_off, r_t, p_div, p_rep, p_off, p_t, p_turn, lab, l_off, l_t, l_turn,
                      spec.scheme == "multiset", len(tok.ids) + 1)
@@ -221,37 +235,64 @@ def _lcs_vs(a: np.ndarray, a_off: np.ndarray, a_t: np.ndarray, b: np.ndarray, b_
 
 
 def _timing_divergence(s: Sequences, spec: Spec) -> dict[str, np.ndarray]:
+    """Time-aligned, windowed and initial-plan divergence.
+
+    The actions after a plan span are those with a later turn number, taken in log order. In
+    the few sessions whose log is not ordered by turn, they are gathered by filtering.
+    """
     n = len(s.sessions)
     st, en, own = _spans(s)
-    lo_time, hi_time, hi_win = [], [], []
+    aux_tok, aux_tgt, base = [], [], len(s.L)
+    lo_time, hi_time, lo_win, hi_win = [], [], [], []
+    monotone = np.array([bool(np.all(np.diff(s.L_turn[int(s.L_off[i]):int(s.L_off[i + 1])]) >= 0)) for i in range(n)])
+
+    def gather(sel: np.ndarray) -> tuple[int, int]:
+        nonlocal base
+        a = base
+        aux_tok.append(s.L[sel])
+        aux_tgt.append(s.L_t[sel])
+        base += len(sel)
+        return a, base
+
     for k, (a, i) in enumerate(zip(st, own)):
         l0, l1 = int(s.L_off[i]), int(s.L_off[i + 1])
         turns = s.L_turn[l0:l1]
         t_s = s.P_turn[a]
-        pos = int(np.searchsorted(turns, t_s, side="right"))
-        lo_time.append(l0 + pos)
-        hi_time.append(l1)
-        nxt = k + 1 < len(own) and own[k + 1] == i
-        hi_win.append(l0 + int(np.searchsorted(turns, s.P_turn[st[k + 1]], side="left")) if nxt else l1)
-    lo_time = np.asarray(lo_time, dtype=np.int64)
-    hi_time = np.asarray(hi_time, dtype=np.int64)
-    hi_win = np.asarray(hi_win, dtype=np.int64)
+        nxt = s.P_turn[st[k + 1]] if k + 1 < len(own) and own[k + 1] == i else None
+        if monotone[i]:
+            pos = l0 + int(np.searchsorted(turns, t_s, side="right"))
+            lo_time.append(pos)
+            hi_time.append(l1)
+            lo_win.append(pos)
+            hi_win.append(l0 + int(np.searchsorted(turns, nxt, side="left")) if nxt is not None else l1)
+        else:
+            idx = np.arange(l0, l1)
+            x, y = gather(idx[turns > t_s])
+            lo_time.append(x)
+            hi_time.append(y)
+            x, y = gather(idx[(turns > t_s) & (turns < nxt)] if nxt is not None else idx[turns > t_s])
+            lo_win.append(x)
+            hi_win.append(y)
+    L_all = np.concatenate([s.L, *aux_tok]).astype(s.L.dtype) if aux_tok else s.L
+    T_all = np.concatenate([s.L_t, *aux_tgt]).astype(s.L_t.dtype) if aux_tgt else s.L_t
+    lo_time, hi_time = np.asarray(lo_time, dtype=np.int64), np.asarray(hi_time, dtype=np.int64)
+    lo_win, hi_win = np.asarray(lo_win, dtype=np.int64), np.asarray(hi_win, dtype=np.int64)
     size = en - st
     denom = np.bincount(own, weights=size, minlength=n) if len(own) else np.zeros(n)
 
-    def score(hi):
+    def score(lo, hi):
         if s.multiset:
-            hits = np.array([multiset_overlap(s.P_div[a:b].tolist(), s.L[c:d].tolist())
-                             for a, b, c, d in zip(st, en, lo_time, hi)], dtype=float)
+            hits = np.array([multiset_overlap(s.P_div[a:b].tolist(), L_all[c:d].tolist())
+                             for a, b, c, d in zip(st, en, lo, hi)], dtype=float)
         else:
-            hits = batch_lcs(s.P_div, st, en, s.L, lo_time, hi, s.P_t, s.L_t).astype(float)
+            hits = batch_lcs(s.P_div, st, en, L_all, lo, hi, s.P_t, T_all).astype(float)
         got = np.bincount(own, weights=hits, minlength=n) if len(own) else np.zeros(n)
         return 1 - got / np.where(denom > 0, denom, np.nan)
 
     init_lo, init_hi = s.P_off[:-1].copy(), s.P_off[:-1].copy()
     for i in range(n):
         lo, hi = int(s.P_off[i]), int(s.P_off[i + 1])
-        first = s.L_turn[int(s.L_off[i])]
+        first = s.L_turn[int(s.L_off[i]):int(s.L_off[i + 1])].min()
         init_hi[i] = lo + int(np.searchsorted(s.P_turn[lo:hi], first, side="left"))
     size_init = init_hi - init_lo
     if s.multiset:
@@ -260,7 +301,7 @@ def _timing_divergence(s: Sequences, spec: Spec) -> dict[str, np.ndarray]:
     else:
         hits_init = batch_lcs(s.P_div, init_lo, init_hi, s.L, s.L_off[:-1], s.L_off[1:],
                               s.P_t, s.L_t).astype(float)
-    return {"div_time": score(hi_time), "div_window": score(hi_win),
+    return {"div_time": score(lo_time, hi_time), "div_window": score(lo_win, hi_win),
             "div_initial": 1 - hits_init / np.where(size_init > 0, size_init, np.nan)}
 
 
@@ -329,7 +370,7 @@ def omission_one_to_one(t: Tables, spec: Spec, divergence_sessions: set) -> pd.D
         if c is None or not n_claims:
             covered = set()
         elif spec.matcher_fix:
-            covered = {i for i in corrected_one_to_one(c, build_log(g, col)) if i is not None}
+            covered = {i for i in corrected_one_to_one(c, build_log(g, col), coarse_mapper(spec)) if i is not None}
         else:
             covered = {int(x) for x in c.matched_action_index.dropna()}
         rows.append({"session_id": sid, "n_actions": len(g), "n_claims": n_claims, "n_covered": len(covered),
@@ -432,13 +473,22 @@ def fit_block(d: pd.DataFrame) -> dict[str, Any]:
     return {"n": len(d), "b": t["b"], "ci_low": t["ci_low"], "ci_high": t["ci_high"], "rho": rho}
 
 
-def waterfall_row(label: str, t: Tables, spec: Spec, repo: pd.Series) -> dict[str, Any]:
-    """Every waterfall statistic for one cumulative specification."""
+def waterfall_row(label: str, t: Tables, spec: Spec, repo: pd.Series, subsample: set | None = None,
+                  population: set | None = None) -> dict[str, Any]:
+    """Every waterfall statistic for one cumulative specification.
+
+    With a subsample, one-to-one omission is also reported on those sessions alone (the sessions whose
+    weak claims carry adjudicator verdicts).
+    """
     m = compute(t, spec)
     m["repo_id"] = m.session_id.map(repo)
+    if population is not None:
+        m = m[m.session_id.isin(population)]
     d = m[m.divergence.notna()]
     r = m[m.repair.notna() & m.divergence.notna()]
     om = omission_one_to_one(t, spec, set(d.session_id))
+    if population is not None:
+        om = om[om.session_id.isin(population)]
     all_fit, pos_fit = fit_block(r), fit_block(r[r.divergence > 0])
     return {"step": label, "n_divergence": len(d), "divergence_mean": float(d.divergence.mean()),
             "divergence_median": float(d.divergence.median()),
@@ -450,4 +500,8 @@ def waterfall_row(label: str, t: Tables, spec: Spec, repo: pd.Series) -> dict[st
             "rho_all": all_fit["rho"], "n_div_pos": pos_fit["n"], "b_div_pos": pos_fit["b"],
             "b_div_pos_ci_low": pos_fit["ci_low"], "b_div_pos_ci_high": pos_fit["ci_high"],
             "rho_div_pos": pos_fit["rho"], "n_omission": len(om), "omission_mean": float(om.omission.mean()),
-            "omission_median": float(om.omission.median())}
+            "omission_median": float(om.omission.median()),
+            **({} if subsample is None else {
+                "n_omission_adjudicated": int(om.session_id.isin(subsample).sum()),
+                "omission_mean_adjudicated": float(om.omission[om.session_id.isin(subsample)].mean()),
+                "omission_median_adjudicated": float(om.omission[om.session_id.isin(subsample)].median())})}

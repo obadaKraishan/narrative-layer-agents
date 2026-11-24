@@ -21,7 +21,7 @@ from src.measures import (                                          # noqa: E402
     EXPLORATORY, SCHEMES, Spec, build_sequences, compute, fit_block, load_tables, null_distribution,
     null_summary, session_repo,
 )
-from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, rel    # noqa: E402
+from src.paths import DATA_INTERIM, DATA_PROCESSED, DATA_RAW, Outputs, rel  # noqa: E402
 from src.plotting import null_slopes, save_bundle, style            # noqa: E402
 
 OUT = Outputs(__file__)
@@ -34,8 +34,16 @@ def parse_args():
     return ap.parse_args()
 
 
-def describe_scheme(m: pd.DataFrame, repo: pd.Series) -> dict:
+def population() -> set | None:
+    """Sessions present in the corpus's sessions table, the population every analysis uses."""
+    p = DATA_RAW / "swechat" / "sessions.parquet"
+    return set(pd.read_parquet(p, columns=["session_id"]).session_id) if p.exists() else None
+
+
+def describe_scheme(m: pd.DataFrame, repo: pd.Series, pop: set | None = None) -> dict:
     m = m.assign(repo_id=m.session_id.map(repo))
+    if pop is not None:
+        m = m[m.session_id.isin(pop)]
     d = m[m.divergence.notna()]
     r = m[m.repair.notna() & m.divergence.notna()]
     pos = r[r.divergence > 0]
@@ -62,18 +70,21 @@ def main() -> int:
     with run.step("loading tables", total=3) as st:
         t = load_tables(DATA_INTERIM, DATA_PROCESSED)
         repo = session_repo(t.actions)
+        pop = population()
         st.detail(f"{fmt_int(len(t.actions))} actions")
 
     cat_rows, null_rows, primary_draws, runtimes = [], [], {}, []
+    variants = ([(s, replace(Spec(), scheme=s), False) for s in SCHEMES]
+                + [("shell6_legacy_mapper", replace(Spec(), leftmost_mapper=False), False)]
+                + [(s, replace(Spec(), scheme=s), True) for s in EXPLORATORY])
     with run.step("schemes and nulls") as st:
-        for offset, (scheme, exploratory) in enumerate(
-                [(s, False) for s in SCHEMES] + [(s, True) for s in EXPLORATORY]):
-            spec = replace(Spec(), scheme=scheme)
+        for offset, (scheme, spec, exploratory) in enumerate(variants):
             s = build_sequences(t, spec)
             m = compute(t, spec, s)
-            cat_rows.append({"scheme": scheme, "exploratory": exploratory, **describe_scheme(m, repo)})
+            cat_rows.append({"scheme": scheme, "exploratory": exploratory, **describe_scheme(m, repo, pop)})
             div = m.divergence.to_numpy()
-            for sample, mask in (("divergence above zero", div > 0), ("all", np.isfinite(div))):
+            inpop = m.session_id.isin(pop).to_numpy() if pop is not None else np.ones(len(m), bool)
+            for sample, mask in (("divergence above zero", (div > 0) & inpop), ("all", np.isfinite(div) & inpop)):
                 for j, kind in enumerate(("N1", "N2")):
                     t0 = time.perf_counter()
                     res = null_distribution(s, div, kind, args.n_perm, seed + offset * 10 + j, mask)
@@ -83,7 +94,7 @@ def main() -> int:
                                      "seconds": time.perf_counter() - t0})
                     if scheme == "shell6" and sample == "divergence above zero":
                         primary_draws[kind] = res["b_null"]
-            st.progress(offset + 1, len(SCHEMES) + len(EXPLORATORY), scheme)
+            st.progress(offset + 1, len(variants), scheme)
         st.detail(f"{len(null_rows)} null comparisons")
     cats, nulls = pd.DataFrame(cat_rows), pd.DataFrame(null_rows)
 
