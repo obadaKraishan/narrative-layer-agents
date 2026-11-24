@@ -203,7 +203,7 @@ def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
 def primary_matcher(coverage: list[dict]) -> dict:
     """The pre-specified choice: J1 if its micro F1 reaches the threshold, otherwise the better rule bound.
 
-    The rule bounds are the Round 3 ones; the Round 2 strict bound is scored but never chosen.
+    The rule bounds are the current ones; the earlier strict bound, with path segments, is scored but never chosen.
     """
     f1 = {r["matcher"]: r["micro_f1"] for r in coverage}
     if f1.get("j1") is not None and f1["j1"] >= J1_PRIMARY_F1:

@@ -422,7 +422,7 @@ def _script_kind(name: str) -> str | None:
 
 # The parser the test-run audit introduced: option values of package runners, task runners, run wrappers, nested
 # runners, tester binaries run through a package runner, and `make check`. It applies to every fine type. With
-# audit=False the parser is the Round 2 one, which the cached model-job prompts were built with.
+# audit=False the parser is the earlier one, which the cached model-job prompts were built with.
 _PKG_VALUE_FLAGS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"}
 _TASK_RUNNERS = {"mise", "just", "task", "turbo", "nx", "moon"}
 _TASK_WORDS = {"run", "run-many", "affected", "task", "tasks"}
@@ -595,7 +595,7 @@ def _shell_kind(command: str | None, audit: bool) -> str:
 def classify_shell(command: str | None, round2: bool = False) -> str:
     """Fine type of a shell command: highest-priority segment wins.
 
-    round2=True types with the Round 2 parser, which is how the Round 2 model jobs saw the log.
+    round2=True types with the parser before the test-run audit, which is how the cached model jobs saw the log.
     """
     return _shell_kind(command, audit=not round2)
 
@@ -642,7 +642,7 @@ def classify_tool(tool: str | None, command: str | None = None, round2: bool = F
 def annotate_actions(actions: pd.DataFrame, round2: bool = False) -> pd.DataFrame:
     """Add fine_type, coarse_shell and action_basename to an ordered action table.
 
-    round2=True types shell commands as before the Round 3 test-run audit (see classify_shell).
+    round2=True types shell commands as before the test-run audit (see classify_shell).
     """
     df = actions.sort_values(["session_id", "action_index"]).copy()
     cmds = df.command if "command" in df else pd.Series([None] * len(df), index=df.index)
@@ -807,7 +807,7 @@ def target_tokens(text: str | None, target: str | None, path_segments: bool = Fa
     """Strict-bound targets a claim names, each with the rule that admits it.
 
     The primary bound admits file basenames with an extension and non-stoplist command tokens. With
-    path_segments, directory names of four or more characters count too (the Round 2 bound).
+    path_segments, directory names of four or more characters count too (the earlier bound, a sensitivity).
     """
     raw = str(text or "")
     cands = [(m, "/" in m) for m in PATH_RE.findall(raw)]

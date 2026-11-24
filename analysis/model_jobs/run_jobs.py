@@ -71,7 +71,8 @@ def _script(rel_path: str, name: str):
 def compact_log(actions: pd.DataFrame) -> list[str]:
     """Never drops an action. Each line is capped at 100 characters.
 
-    Lines carry the Round 2 labels (fine_type_round2), which the cached outputs were produced with.
+    Lines carry the labels the cached outputs were produced with (fine_type_round2, the parser before the
+    test-run audit).
     """
     col = "fine_type_round2" if "fine_type_round2" in actions else "fine_type"
     return [f"{int(i)} | {t} | {tool} | {str(target)}"[:100]

@@ -54,7 +54,7 @@ def canonicalize(df: pd.DataFrame) -> pd.DataFrame:
             "file_path", "category", "bash_category", "agent", "model", "repo_id", "tool_call_id", "episode_id"]
     actions = tools[[c for c in cols if c in tools.columns]].reset_index(drop=True)
     actions = annotate_actions(actions)
-    # The labels the Round 2 model jobs were sent with, before the audit's parser.
+    # The labels the cached model jobs were sent with, before the audit's parser.
     actions["fine_type_round2"] = annotate_actions(actions, round2=True).fine_type.to_numpy()
     actions["episode_secondary"] = secondary_episodes(actions)
     return actions.reset_index(drop=True)

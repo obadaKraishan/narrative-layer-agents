@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Round 3b: what self-reports say about planned tests, commits and pushes that were not carried out.
+"""What self-reports say about planned tests, commits and pushes that were not carried out.
 
-Every definition and the decision rule were fixed before this script was first run (revision brief R3b).
+Every definition and the decision rule were fixed before this script was first run.
 """
 
 from __future__ import annotations

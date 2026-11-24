@@ -230,7 +230,7 @@ def build() -> Lines:
     st = pd.read_csv(SRC["steps"])
     con = pd.read_csv(SRC["step_contrasts"])
     sj = json.loads(SRC["steps_json"].read_text())
-    L.head("Abandoned steps (Round 3b)")
+    L.head("Abandoned steps")
     for cat in ("tests", "commit", "push"):
         cell = st[(st.category == cat) & (st.cell == "planned and abandoned")].iloc[0]
         p = con[(con.category == cat) & (con.check == "primary")].iloc[0]

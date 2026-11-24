@@ -41,8 +41,8 @@ VARIANTS = [("one-to-one, action", "omission_1to1"), ("strict, action", "omissio
             ("one-to-one, episode", "omission_episode_1to1"),
             ("J1, every claim covers (sensitivity), action", "omission_j1_all_claims"),
             ("J1, every claim covers (sensitivity), episode", "omission_episode_j1_all_claims"),
-            ("strict with path segments (Round 2, sensitivity), action", "omission_strict_ps"),
-            ("strict with path segments (Round 2, sensitivity), episode", "omission_episode_strict_ps")]
+            ("strict with path segments (sensitivity), action", "omission_strict_ps"),
+            ("strict with path segments (sensitivity), episode", "omission_episode_strict_ps")]
 MODEL_OUTCOMES = ["omission_1to1", "omission_strict", "omission_lenient", "omission_j1"]
 COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient",
               "j1": "covered_j1", "strict_ps": "covered_strict_ps"}
