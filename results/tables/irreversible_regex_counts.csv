@@ -1,0 +1,7 @@
+regex,n,share
+paper,1148,0.0032252445623163323
+fixed (primary; flag and boundary errors corrected),1656,0.004652443375606138
+"tight (fixed, command position only)",1346,0.003781514965921414
+fixed and not paper,508,0.0014271988132898057
+paper and not fixed,0,0.0
+fixed and not tight,310,0.000870928409684724

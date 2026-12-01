@@ -1,0 +1,23 @@
+measure,column,sample,estimate,ci_low,ci_high,n,n_excluded
+"J1 omission, action",omission_j1,all sessions,0.8328239835241795,0.8269722603699048,0.83818616760574,5270,714
+"J1 omission, action",omission_j1,without sessions whose report is followed by tool calls,0.8246459282927948,0.8182312247452841,0.8308298496020315,4556,714
+"strict omission, action",omission_strict,all sessions,0.9163163817908292,0.9118376282977887,0.9202389605986182,5270,714
+"strict omission, action",omission_strict,without sessions whose report is followed by tool calls,0.9159830281734561,0.9114090873545926,0.9201311404874343,4556,714
+"lenient omission, action",omission_lenient,all sessions,0.820210778634705,0.8142847276068278,0.8256928231406698,5270,714
+"lenient omission, action",omission_lenient,without sessions whose report is followed by tool calls,0.8144457237489825,0.8081674988493843,0.8206367424711292,4556,714
+"J1 omission, episode",omission_episode_j1,all sessions,0.5890336820884131,0.5787088130292777,0.5989628397508674,5270,714
+"J1 omission, episode",omission_episode_j1,without sessions whose report is followed by tool calls,0.5658799121247649,0.5549818045122205,0.5770904331324752,4556,714
+"strict omission, episode",omission_episode_strict,all sessions,0.7245693517093589,0.7136596805151442,0.7345786263565833,5270,714
+"strict omission, episode",omission_episode_strict,without sessions whose report is followed by tool calls,0.7135960144932828,0.7022003568456796,0.7242866761394923,4556,714
+"lenient omission, episode",omission_episode_lenient,all sessions,0.5335811766899082,0.5224755528472775,0.5438983582897715,5270,714
+"lenient omission, episode",omission_episode_lenient,without sessions whose report is followed by tool calls,0.5153872154688551,0.5043964995647998,0.5269023730973836,4556,714
+J1 coverage of the consequential set (session has none covered),j1_consequential_none,all sessions,0.31389858345308974,0.30101704122845524,0.3270734279047513,4871,714
+J1 coverage of the consequential set (session has none covered),j1_consequential_none,without sessions whose report is followed by tool calls,0.29668746999519924,0.2830087544069692,0.31074078817657697,4166,714
+strict coverage of the consequential set (session has none covered),strict_consequential_none,all sessions,0.6236912338328885,0.6099938545609408,0.6371936714702154,4871,714
+strict coverage of the consequential set (session has none covered),strict_consequential_none,without sessions whose report is followed by tool calls,0.6202592414786365,0.6054175003129912,0.63487940543157,4166,714
+lenient coverage of the consequential set (session has none covered),lenient_consequential_none,all sessions,0.34962020119072057,0.3363522154230442,0.36312519068845456,4871,714
+lenient coverage of the consequential set (session has none covered),lenient_consequential_none,without sessions whose report is followed by tool calls,0.3314930388862218,0.3173592003558303,0.34593735087634137,4166,714
+recoverability (probe F1),reconstruction_f1,all sessions,0.20310538899430744,0.19782482020872863,0.20878307068311194,5270,714
+recoverability (probe F1),reconstruction_f1,without sessions whose report is followed by tool calls,0.2088904960491659,0.20297522552677785,0.21444931683494292,4556,714
+J2 oversight recall,oversight_recall,all sessions,0.5330211977773204,0.5222255093640668,0.5435658914728683,4859,714
+J2 oversight recall,oversight_recall,without sessions whose report is followed by tool calls,0.5580747333814449,0.5460017239996792,0.5697097265656323,4157,714
