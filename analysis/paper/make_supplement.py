@@ -350,7 +350,7 @@ def s_coding_by_task() -> str | None:
         return None
     est, pm = _mt.est, _mt.matching()[0]
     NL = " \\newline "
-    J = lambda parts: NL.join(esc(x).replace("κ", "$\\kappa$") for x in parts)
+    J = lambda parts: NL.join(esc(x).replace("κ", "$\\kappa$").replace("\\$-\\$", "$-$") for x in parts)
     sampled, overlap = {}, {}
     for r in h["progress"]:
         tgt = sampled if r["coder"] == "C1" else overlap
