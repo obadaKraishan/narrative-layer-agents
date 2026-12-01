@@ -221,16 +221,20 @@ def build() -> Lines:
               note=f"{row.family}; bounds {ci(row.bound_low, row.bound_high)}; TOST p {pval(row.tost_p)}; {row.label}",
               ci_label="90% CI")
 
-    k = json.loads(SRC["kappa"].read_text())
-    s = json.loads(SRC["september"].read_text())
-    w = s["reweighted"]["weighted"]
-    L.head("September validation of the adjudicator (99 claims)")
-    L.add("Cohen's κ, paper's matrix, corrected CI", k["kappa"], *k["ci_bootstrap"], k["n"], unit="claims", src=r("kappa"),
-          field="kappa, ci_bootstrap", note=f"analytic CI {ci(*k['ci_analytic'])}; the paper reported no interval")
-    L.add("Cohen's κ, reweighted to the model-decided verdict mix", w["kappa"]["estimate"], *w["kappa"]["ci"], s["sheet"]["n"],
-          unit="claims", src=r("september"), field="reweighted.weighted.kappa",
-          note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} {ci(*w['agreement']['ci'])}; "
-                f"human-supported {num(w['share_a']['estimate'])}, adjudicator-supported {num(w['share_b']['estimate'])}"))
+    if SRC["kappa"].exists():
+        k = json.loads(SRC["kappa"].read_text())
+        L.head("September validation of the adjudicator (99 claims)")
+        L.add("Cohen's κ, paper's matrix, corrected CI", k["kappa"], *k["ci_bootstrap"], k["n"], unit="claims", src=r("kappa"),
+              field="kappa, ci_bootstrap", note=f"analytic CI {ci(*k['ci_analytic'])}; the paper reported no interval")
+    if SRC["kappa"].exists() and SRC["september"].exists():
+        # needs the earlier adjudication sheet, which holds corpus text and is not released
+        s = json.loads(SRC["september"].read_text())
+        w = s["reweighted"]["weighted"]
+        L.add("Cohen's κ, reweighted to the model-decided verdict mix", w["kappa"]["estimate"], *w["kappa"]["ci"], s["sheet"]["n"],
+              unit="claims", src=r("september"), field="reweighted.weighted.kappa",
+              note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} "
+                    f"{ci(*w['agreement']['ci'])}; human-supported {num(w['share_a']['estimate'])}, adjudicator-supported "
+                    f"{num(w['share_b']['estimate'])}"))
 
     st = pd.read_csv(SRC["steps"])
     con = pd.read_csv(SRC["step_contrasts"])
@@ -261,6 +265,7 @@ def build() -> Lines:
                 f"{num(va['other_types']['share_abandoned'])} {ci(*va['other_types']['ci'])} of "
                 f"{count(va['other_types']['n_units'])}"))
     validation(L, r, load_config().matching)
+    coded_sessions(L, r, load_config().matching)
     confirmations(L, r, load_config().matching)
     return L
 
@@ -359,6 +364,34 @@ def validation(L: Lines, r, m) -> None:
           field=f"intercoder.{lo['task']}.{lo['field']}", note=f"agreement {num(lo['agreement'])}; every field in s_coding_by_task")
     L.add("Inter-coder kappa, highest field", hi["value"], hi["ci_low"], hi["ci_high"], hi["n"], unit="judgements", src=src,
           field=f"intercoder.{hi['task']}.{hi['field']}")
+
+
+def coded_sessions(L: Lines, r, m) -> None:
+    """Omission on the sessions coded in full (T2): the coder's, each matcher's, and how far each matcher is from the coder."""
+    if not SRC["coding"].exists():
+        return
+    t2 = json.loads(SRC["coding"].read_text())["T2"]
+    coder = t2.get("session_omission_coder")
+    if not coder:
+        return
+    rows = {x["matcher"]: x for x in t2["session_omission"]}
+    n = coder["n_sessions"]
+    L.head(f"Omission on the {n} sessions coded in full (hand coding, the coder's covered actions as truth)")
+    for lev, what in (("action", "actions"), ("episode", "episodes")):
+        c = coder[lev]
+        L.add(f"Coder's omission over {what}", c["mean"], *c["ci"], n, src=r("coding"), field=f"T2.session_omission_coder.{lev}",
+              note="mean over sessions; interval: bootstrap over sessions")
+    for key, name in (("lenient", matcher_label("lenient", m.primary)), ("strict", matcher_label("strict", m.primary)),
+                      ("j1", matcher_label("j1", m.primary)), ("corrected_one_to_one", "One-to-one")):
+        if key not in rows:
+            continue
+        for lev, what in (("action", "actions"), ("episode", "episodes")):
+            d = rows[key][lev]
+            rho = "n/a" if d["spearman"] is None else f"{num(d['spearman'])} {ci(*d['spearman_ci'])}"
+            L.add(f"{name}, omission over {what}, same sessions", d["matcher_mean"], *d["matcher_mean_ci"], n, src=r("coding"),
+                  field=f"T2.session_omission.{key}.{lev}",
+                  note=(f"minus the coder {num(d['mean_diff'])} {ci(*d['mean_diff_ci'])}; mean absolute difference "
+                        f"{num(d['mae'])} {ci(*d['mae_ci'])}; Spearman rho {rho}"))
 
 
 def confirmations(L: Lines, r, m) -> None:

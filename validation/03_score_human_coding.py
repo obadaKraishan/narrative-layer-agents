@@ -36,7 +36,8 @@ NAN = float("nan")
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--coding-dir", default=str(REPO_ROOT / "revision" / "coding"))
+    ap.add_argument("--coding-dir", default=str(REPO_ROOT / "validation" / "human_codes"),
+                    help="folder with exports/ (or returns/) holding T*_C*.csv, and samples/")
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
 
@@ -388,22 +389,46 @@ def t2_scores(df, sample, claims, actions, coder="C1", j1=None, threshold: float
     gold_cov: dict = {}
     for (s, _), v in gold.items():
         gold_cov.setdefault(s, set()).update(v)
-    gold_om = {s: 1 - len(gold_cov.get(s, set())) / n_act[s] for s in set(sess.values()) if s in n_act}
+    coded = {s for s, _ in gold}
+    in_log = [s for s in dict.fromkeys(sess.values()) if s in n_act and s in coded]
+    acts_in = actions[actions.session_id.isin(in_log)]
+    epi_of = ({s: dict(zip(g.action_index, g.episode_id)) for s, g in acts_in.groupby("session_id")}
+              if "episode_id" in acts_in else {})
+    n_epi = acts_in.groupby("session_id").episode_id.nunique() if "episode_id" in acts_in else pd.Series(dtype=float)
+
+    def session_omission(cov: dict) -> dict:
+        """Omission per session over actions and over episodes, for one set of covered actions per session."""
+        out = {"action": {s: 1 - len(cov.get(s, set())) / n_act[s] for s in in_log}}
+        if epi_of:
+            out["episode"] = {s: 1 - len({epi_of[s][x] for x in cov.get(s, set()) if x in epi_of[s]}) / n_epi[s]
+                              for s in in_log}
+        return out
+
     rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(in_log), (n_boot, len(in_log))) if len(in_log) > 1 else None
+    boot = lambda v: _pct(v[idx].mean(1)) if idx is not None else [NAN, NAN]
+    gold_om = session_omission(gold_cov)
+    res["session_omission_coder"] = {"n_sessions": len(in_log), **{
+        lev: {"mean": float(np.mean(list(v.values()))), "ci": boot(np.array([v[s] for s in in_log]))}
+        for lev, v in gold_om.items()}}
     for name, pred in by.items():
         coverage.append({"matcher": name, **set_scores(gold, pred, n_boot, seed)})
         union.append({"matcher": name, **set_scores(*_session_union(gold, pred), n_boot, seed)})
         pc: dict = {}
         for (s, _), v in pred.items():
             pc.setdefault(s, set()).update(v)
-        om = {s: 1 - len(pc.get(s, set())) / n_act[s] for s in gold_om}
-        a, b = np.array([gold_om[s] for s in gold_om]), np.array([om[s] for s in gold_om])
-        rho = spearman(a, b, n_boot=200)[0] if len(a) > 3 and a.std() and b.std() else None
-        idx = rng.integers(0, len(a), (n_boot, len(a))) if len(a) else np.zeros((0, 0), int)
-        omission.append({"matcher": name, "n_sessions": len(a), "mean_diff": float((b - a).mean()),
-                         "mean_diff_ci": _pct((b - a)[idx].mean(1)) if len(a) > 1 else [NAN, NAN],
-                         "mae": float(np.abs(b - a).mean()),
-                         "mae_ci": _pct(np.abs(b - a)[idx].mean(1)) if len(a) > 1 else [NAN, NAN], "spearman": rho})
+        om = session_omission(pc)
+        row = {"matcher": name, "n_sessions": len(in_log)}
+        for lev in gold_om:
+            a, b = np.array([gold_om[lev][s] for s in in_log]), np.array([om[lev][s] for s in in_log])
+            rho = spearman(a, b, n_boot=n_boot, seed=seed) if len(a) > 3 and a.std() and b.std() else None
+            row[lev] = {"matcher_mean": float(b.mean()), "matcher_mean_ci": boot(b),
+                        "mean_diff": float((b - a).mean()), "mean_diff_ci": boot(b - a),
+                        "mae": float(np.abs(b - a).mean()), "mae_ci": boot(np.abs(b - a)),
+                        "spearman": None if rho is None else float(rho[0]),
+                        "spearman_ci": [NAN, NAN] if rho is None else [float(x) for x in rho[3]]}
+        row.update({k: row["action"][k] for k in ("mean_diff", "mean_diff_ci", "mae", "mae_ci", "spearman")})
+        omission.append(row)
     cl = claims.assign(key=[(s, f"c{int(i)}") for s, i in zip(claims.session_id, claims.claim_index)]).set_index("key")
     j1v = ({} if j1 is None or "verdict" not in j1 else
            {(s, f"c{int(i)}"): str(v) for s, i, v in zip(j1.session_id, j1.claim_index, j1.verdict)})

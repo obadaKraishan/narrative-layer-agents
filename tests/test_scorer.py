@@ -245,3 +245,15 @@ def test_t7_asserting_confirmed_needs_all_three_answers():
     res = scorer.t7_scores(export(rows), sample, n_boot=100)
     assert res["asserting_confirmed"]["k"] == 1 and res["asserting_confirmed"]["n"] == 3
     assert res["asserting_confirmed"]["label_only"]["k"] == 2
+
+
+def test_t2_session_omission_against_the_coder_at_both_levels():
+    df = export([("T2", "C1", "T2-001", "c0", "actions", "1"), ("T2", "C1", "T2-001", "c0", "verdict", "supported"),
+                 ("T2", "C1", "T2-001", "c1", "actions", "2"), ("T2", "C1", "T2-001", "c1", "verdict", "supported")])
+    r = scorer.t2_scores(df, SAMPLE, CLAIMS, ACTIONS, n_boot=100)
+    coder = r["session_omission_coder"]
+    assert coder["n_sessions"] == 1 and coder["action"]["mean"] == 0.5 and coder["episode"]["mean"] == 0.0
+    lenient = {x["matcher"]: x for x in r["session_omission"]}["lenient"]
+    # the lenient sets cover actions 0, 1 and 2: three of four actions, both episodes
+    assert lenient["action"]["matcher_mean"] == 0.25 and lenient["action"]["mean_diff"] == -0.25
+    assert lenient["episode"]["matcher_mean"] == 0.0 and lenient["episode"]["mae"] == 0.0

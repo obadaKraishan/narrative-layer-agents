@@ -1,0 +1,13 @@
+stage,n,note
+sessions in corpus,5851,SWE-chat sessions.parquet
+with a log,5475,at least one tool call
+with a self-report,5270,"retrospective span of at least 20 characters, and a log"
+with at least one claim,4798,extraction returned one or more claims
+omission defined,5270,self-report and at least one action
+recoverability defined,5270,probe output present
+"divergence, pooled",2646,plan units and actions
+"divergence, time-aligned",2646,primary definition
+"divergence, windowed",2646,actions before the next plan span
+"divergence, initial plan only",160,units stated before the first action
+repair,2329,"plan, log and report"
+with a primary outcome,4387,attribution available
