@@ -46,7 +46,10 @@ TABLES = [
     "analysis/robustness/outputs/csv/equivalence_tests.csv", "analysis/robustness/outputs/csv/scaffold_strata.csv",
     "analysis/robustness/outputs/csv/model_family_strata.csv", "analysis/robustness/outputs/csv/text_type_changes.csv",
     "analysis/model_jobs/outputs/csv/j2_question_accuracy.csv", "analysis/model_jobs/outputs/csv/j3_slope_comparison.csv",
+    "validation/outputs/csv/t2_matcher_coverage.csv", "validation/outputs/csv/intercoder_agreement.csv",
+    "validation/outputs/csv/coding_progress.csv",
 ]
+RESCORED = REPO_ROOT / "analysis/rq2_self_report_fidelity/outputs/csv/rq2_recoverability_rescored.csv"
 STEP_COLS = [f"{c}_{k}" for c in ("tests", "commit", "push") for k in ("planned", "executed")]
 
 
@@ -73,6 +76,10 @@ def sessions_table() -> pd.DataFrame:
             out[c] = s[c].astype(int)
         elif pd.api.types.is_numeric_dtype(s[c]):
             out[c] = s[c]
+    if RESCORED.exists():
+        # the probe's F1 against the shell-aware log types; reconstruction_f1 is against the original types
+        rs = pd.read_csv(RESCORED, usecols=["session_id", "f1_shell_types"])
+        out = out.merge(rs.rename(columns={"f1_shell_types": "reconstruction_f1_shell_types"}), on="session_id", how="left")
     j1 = pd.read_parquet(DATA_PROCESSED / "j1_sessions.parquet")
     out = out.merge(j1[[c for c in j1.columns if c.startswith("omission") or c == "session_id"]], on="session_id", how="left")
     j2 = pd.read_parquet(DATA_PROCESSED / "j2_answers.parquet").drop_duplicates("session_id", keep="last")

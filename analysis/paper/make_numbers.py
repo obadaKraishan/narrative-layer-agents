@@ -221,16 +221,20 @@ def build() -> Lines:
               note=f"{row.family}; bounds {ci(row.bound_low, row.bound_high)}; TOST p {pval(row.tost_p)}; {row.label}",
               ci_label="90% CI")
 
-    k = json.loads(SRC["kappa"].read_text())
-    s = json.loads(SRC["september"].read_text())
-    w = s["reweighted"]["weighted"]
-    L.head("September validation of the adjudicator (99 claims)")
-    L.add("Cohen's κ, paper's matrix, corrected CI", k["kappa"], *k["ci_bootstrap"], k["n"], unit="claims", src=r("kappa"),
-          field="kappa, ci_bootstrap", note=f"analytic CI {ci(*k['ci_analytic'])}; the paper reported no interval")
-    L.add("Cohen's κ, reweighted to the model-decided verdict mix", w["kappa"]["estimate"], *w["kappa"]["ci"], s["sheet"]["n"],
-          unit="claims", src=r("september"), field="reweighted.weighted.kappa",
-          note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} {ci(*w['agreement']['ci'])}; "
-                f"human-supported {num(w['share_a']['estimate'])}, adjudicator-supported {num(w['share_b']['estimate'])}"))
+    if SRC["kappa"].exists():
+        k = json.loads(SRC["kappa"].read_text())
+        L.head("September validation of the adjudicator (99 claims)")
+        L.add("Cohen's κ, paper's matrix, corrected CI", k["kappa"], *k["ci_bootstrap"], k["n"], unit="claims", src=r("kappa"),
+              field="kappa, ci_bootstrap", note=f"analytic CI {ci(*k['ci_analytic'])}; the paper reported no interval")
+    if SRC["kappa"].exists() and SRC["september"].exists():
+        # needs the earlier adjudication sheet, which holds corpus text and is not released
+        s = json.loads(SRC["september"].read_text())
+        w = s["reweighted"]["weighted"]
+        L.add("Cohen's κ, reweighted to the model-decided verdict mix", w["kappa"]["estimate"], *w["kappa"]["ci"], s["sheet"]["n"],
+              unit="claims", src=r("september"), field="reweighted.weighted.kappa",
+              note=(f"stratified bootstrap, 5,000 resamples; agreement {num(w['agreement']['estimate'])} "
+                    f"{ci(*w['agreement']['ci'])}; human-supported {num(w['share_a']['estimate'])}, adjudicator-supported "
+                    f"{num(w['share_b']['estimate'])}"))
 
     st = pd.read_csv(SRC["steps"])
     con = pd.read_csv(SRC["step_contrasts"])

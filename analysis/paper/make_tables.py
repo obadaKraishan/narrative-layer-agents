@@ -309,7 +309,9 @@ def t_scaffold() -> str:
                    sources=[rel(SRC["scaffold"]), rel(SRC["scaffold_json"])])
 
 
-def t_sept_validation() -> str:
+def t_sept_validation() -> str | None:
+    if not (SRC["kappa"].exists() and SRC["september"].exists()):
+        return None  # needs the earlier adjudication sheet, which holds corpus text and is not released
     k = json.loads(SRC["kappa"].read_text())
     s = json.loads(SRC["september"].read_text())
     w, u = s["reweighted"]["weighted"], s["reweighted"]["unweighted"]

@@ -99,7 +99,7 @@ DEFERRED = {"anthropic", "openai", "datasets", "huggingface-hub",
 def check_packages(c: Checks, run) -> None:
     req = REPO_ROOT / "requirements.txt"
     if not req.exists():
-        c.add("requirements.txt", BLOCKER, "missing", "Restore it from the Phase 1 archive.")
+        c.add("requirements.txt", BLOCKER, "missing", "Restore it from the repository.")
         return
     import importlib
     import importlib.metadata as md
@@ -241,7 +241,7 @@ def check_git(c: Checks) -> None:
     gi = REPO_ROOT / ".gitignore"
     if not gi.exists():
         c.add(".gitignore", BLOCKER, "missing",
-              "Without it, data/ and .env can be committed. Restore from the Phase 1 archive.")
+              "Without it, data/ and .env can be committed. Restore it from the repository.")
         return
     text = gi.read_text()
     missing = [p for p in ("data/", "logs/", ".env") if p not in text]
