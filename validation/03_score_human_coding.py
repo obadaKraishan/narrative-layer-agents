@@ -570,8 +570,10 @@ def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, c
             n = r.n_units_now
             bad = int((stated == "n").sum()) if len(stated) == n and n else (0 if n == 0 else None)
             miss = missed
+        sept_bad = _bad_count(r.september_bad_units)
         rows.append({"mode": r.mode, "n_units": n, "bad": np.nan if bad is None else bad, "missed": miss,
-                     "n_units_september": r.n_units_september, "bad_september": _bad_count(r.september_bad_units)})
+                     "n_units_september": r.n_units_september, "bad_september": 0 if sept_bad is None else sept_bad,
+                     "september_unnumbered": sept_bad is None})
     d = pd.DataFrame(rows)
     p_ok, r_ok = d.bad.notna(), d.bad.notna() & d.missed.notna()
     good = (d.n_units - d.bad).to_numpy(float)
@@ -600,7 +602,9 @@ def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, c
         ds = d.n_units_september[sept].to_numpy(float)
         out["precision_september_codes"] = {**prop(int(gs.sum()), int(ds.sum())),
                                             "ci_span_bootstrap": _span_ratio_ci(gs, ds, n_boot, seed + 3),
-                                            "units": int(ds.sum()), "spans": int(sept.sum())}
+                                            "units": int(ds.sum()), "spans": int(sept.sum()),
+                                            "spans_coded_without_unit_numbers": int(d.september_unnumbered.sum()),
+                                            "note": "a span coded without unit numbers counts as no bad unit, as in the paper"}
     return out
 
 
@@ -655,6 +659,8 @@ def t8_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1") -> dict
     d = ensure(w, ["q1", "q2"]).merge(sample, on="item_id")
     d = d[d.q1.isin(["y", "n"]) & d.q2.isin(["y", "n"])]
     out = {"n": len(d)}
+    if {"pool_pattern", "pool_j2"} <= set(sample.columns) and len(sample):
+        out["pools"] = {"pattern": int(sample.pool_pattern.iloc[0]), "j2": int(sample.pool_j2.iloc[0])}
     for source, g in d.groupby("source"):
         k, n = int(((g.q1 == "y") & (g.q2 == "n")).sum()), len(g)
         out[str(source)] = {"ppv": prop(k, n), "report_says_tests_ran": prop((g.q1 == "y").sum(), n),

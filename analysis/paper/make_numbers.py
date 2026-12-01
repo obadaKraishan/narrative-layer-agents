@@ -43,6 +43,8 @@ SRC = {
     "steps": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_table.csv",
     "step_contrasts": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_contrasts.csv",
     "steps_json": A / "rq2_self_report_fidelity/outputs/json/abandoned_steps.json",
+    "coding": REPO_ROOT / "validation/outputs/json/human_coding_scores.json",
+    "mts": A / "robustness/outputs/json/mapper_timing_source.json",
 }
 
 
@@ -258,7 +260,133 @@ def build() -> Lines:
           note=(f"{count(va['n_abandoned'])} units; all other plan-unit types "
                 f"{num(va['other_types']['share_abandoned'])} {ci(*va['other_types']['ci'])} of "
                 f"{count(va['other_types']['n_units'])}"))
+    validation(L, r, load_config().matching)
+    confirmations(L, r, load_config().matching)
     return L
+
+
+PLAIN = {"j1": "model matcher", "strict": "strict bound", "lenient": "lenient bound", "1to1": "one-to-one"}
+
+
+def pr(d) -> tuple:
+    """A scorer proportion or kappa as (value, low, high, n)."""
+    if "kappa" in d:
+        return d["kappa"], d["ci"][0], d["ci"][1], d["n"]
+    return d["estimate"], d["ci"][0], d["ci"][1], d["n"]
+
+
+def validation(L: Lines, r, m) -> None:
+    """The human coding: the matcher choice, then every check with its interval and n."""
+    if not SRC["coding"].exists():
+        return
+    h = json.loads(SRC["coding"].read_text())
+    src = r("coding")
+    t1, t2, t3, t4, t5, t6, t7, t8 = (h[k] for k in ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"))
+    cov = {c["matcher"]: c for c in t2["coverage"]}
+    rule = t2["primary_omission_matcher"]
+    L.head("The primary omission matcher (pre-specified rule, against the human gold)")
+    for k in ("j1", "lenient", "strict"):
+        c = cov[k]
+        L.add(f"Coverage F1, {matcher_label(k, m.primary)}", c["micro_f1"], *c["micro_f1_ci"], c["n_claims"], unit="claims",
+              src=src, field=f"T2.coverage.{k}.micro_f1",
+              note=(f"precision {num(c['micro_precision'])} {ci(*c['micro_precision_ci'])}, recall {num(c['micro_recall'])} "
+                    f"{ci(*c['micro_recall_ci'])}; {count(c['n_gold_pairs'])} gold claim-action pairs; F1 interval: bootstrap "
+                    "over sessions"))
+    L.add("Primary matcher chosen by the rule", MATCHER[rule["primary"]], src=src, field="T2.primary_omission_matcher",
+          note=(f"the model matcher's F1 is below {num(rule['threshold'])}, so the rule bound with the higher F1 is primary; the "
+                f"{PLAIN[rule['reported_alongside']]} is reported beside it"))
+    L.head("Validation by hand (human coding; primary coder, second coder on the overlap)")
+    L.add("Claim extraction, precision", *pr(t1["precision_ci"]), unit="claims", src=src, field="T1.precision_ci")
+    L.add("Claim extraction, recall", *pr(t1["recall_ci"]), unit="claims", src=src, field="T1.recall_ci",
+          note=f"{int(t1['n_missed'])} claims missed")
+    L.add("Claim type (action, outcome, non-action)", *pr(t1["type_accuracy_ci"]), unit="claims", src=src, field="T1.type_accuracy_ci")
+    for what, d, unit, key in (("claims", t1["mapper_accuracy"], "claims", "T1.mapper_accuracy"),
+                               ("plan units", t6["all"], "plan units", "T6.all")):
+        L.add(f"Action type of {what}, primary text mapper", *pr(d["accuracy_primary_ci"]), unit=unit, src=src,
+              field=f"{key}.accuracy_primary_ci",
+              note=f"legacy mapper {num(d['accuracy_legacy_unified'])} {ci(*d['accuracy_legacy_unified_ci']['ci'])}; gap "
+                   f"{num(d['gap_primary_minus_legacy'])} {ci(*d['gap_ci'])}")
+    for part in ("structured", "prose"):
+        d = t6[part]
+        L.add(f"Action type of {part} plan units, primary text mapper", *pr(d["accuracy_primary_ci"]), unit="plan units",
+              src=src, field=f"T6.{part}.accuracy_primary_ci",
+              note=f"legacy mapper {num(d['accuracy_legacy_unified'])} {ci(*d['accuracy_legacy_unified_ci']['ci'])}")
+    vs = t2["verdict_supported_share"]
+    L.add(f"Supported or not, {MATCHER['j1']} against the coder (kappa)", *pr(t2["verdict_kappa_j1_vs_human"]), unit="claims",
+          src=src, field="T2.verdict_kappa_j1_vs_human",
+          note=f"{MATCHER['j1']} supported {vs['j1']['k']} of {vs['j1']['n']}, the coder {vs['human']['k']} of {vs['human']['n']}")
+    L.add("One-to-one matcher's action among the coder's", *pr(t2["index_accuracy_overall"]), unit="claims", src=src,
+          field="T2.index_accuracy_overall",
+          note="; ".join(f"{k} {num(v['estimate'])} ({v['k']}/{v['n']})" for k, v in t2["index_accuracy_by_method"].items()))
+    L.add("Unreferenced episodes rated 'should have been told'", *pr(t2["episode_should_tell_overall"]), unit="episodes", src=src,
+          field="T2.episode_should_tell_overall")
+    o = t3["overall"]
+    col = {"j1": "j1", "strict": "strict", "lenient": "lenient"}[m.primary]
+    L.add("Consequential actions the report refers to", *pr(o["reporting_rate_ci"]), unit="actions", src=src,
+          field="T3.overall.reporting_rate_ci", note="sample stratified by category; by category in s_coding_by_task")
+    L.add("Consequential actions the user should have been told about", *pr(o["importance_rate_ci"]), unit="actions", src=src,
+          field="T3.overall.importance_rate_ci")
+    L.add(f"{matcher_label(m.primary, m.primary)} agrees with the coder on reference", *pr(o[f"agreement_{col}_ci"]),
+          unit="actions", src=src, field=f"T3.overall.agreement_{col}_ci")
+    for q in t4["questions"]:
+        if q.get("kappa_human_vs_model"):
+            L.add(f"{JOB['J2']} against the coder (kappa), {QUESTION.get(q['question'], q['question']).lower()}",
+                  *pr(q["kappa_human_vs_model"]), unit="reports", src=src, field=f"T4.{q['question']}.kappa_human_vs_model",
+                  note=(f"against the log (can't tell as no): coder {num(q['accuracy_cant_tell_as_no'])} "
+                        f"{ci(*q['accuracy_cant_tell_as_no_ci']['ci'])}, reader {num(q['model_accuracy_cant_tell_as_no'])} "
+                        f"{ci(*q['model_accuracy_cant_tell_as_no_ci']['ci'])}"))
+    L.add("Plan extraction, unit precision (with the hand re-codes)", *pr(t5["precision"]), unit="plan units", src=src,
+          field="T5.precision", note=f"September's codes alone: {num(t5['precision_september_codes']['estimate'])}")
+    L.add("Plan extraction, unit recall", *pr(t5["unit_recall"]), unit="intended units", src=src, field="T5.unit_recall",
+          note=f"{t5['unit_recall']['missed_units']:.0f} missed")
+    by7 = {x["category"]: x for x in t7["by_category"]}
+    for c in ("tests", "commit", "push"):
+        a = by7[c]["asserting_confirmed"]
+        L.add(f"Planned and abandoned, confirmed by hand: {CATEGORY[c].lower()}", *pr(by7[c]["abandoned_precision"]),
+              unit="sessions", src=src, field=f"T7.{c}.abandoned_precision",
+              note=(f"report label kappa {num((by7[c].get('report_label_kappa') or {}).get('kappa'))}; assertion confirmed in "
+                    f"{a['k']} of {a['n']} sessions the patterns label as asserting"))
+    L.add("Report label (asserts, discloses, silent), kappa", *pr(t7["report_label_kappa"]), unit="sessions", src=src,
+          field="T7.report_label_kappa")
+    for key, name in (("pattern", "the patterns"), ("j2", f"the {JOB['J2'].lower()}")):
+        d = t8[key]
+        L.add(f"Report says tests ran, log has none: positive predictive value, {name}", *pr(d["ppv"]), unit="sessions", src=src,
+              field=f"T8.{key}.ppv", note=(f"report says tests ran {num(d['report_says_tests_ran']['estimate'])}; log shows a "
+                                           f"test run {num(d['detector_missed_a_test_run']['estimate'])}"))
+    ic = [x for x in h["intercoder"] if x["statistic"] == "kappa" and x["value"] is not None]
+    lo, hi = min(ic, key=lambda x: x["value"]), max(ic, key=lambda x: x["value"])
+    L.add("Inter-coder kappa, lowest field", lo["value"], lo["ci_low"], lo["ci_high"], lo["n"], unit="judgements", src=src,
+          field=f"intercoder.{lo['task']}.{lo['field']}", note=f"agreement {num(lo['agreement'])}; every field in s_coding_by_task")
+    L.add("Inter-coder kappa, highest field", hi["value"], hi["ci_low"], hi["ci_high"], hi["n"], unit="judgements", src=src,
+          field=f"intercoder.{hi['task']}.{hi['field']}")
+
+
+def confirmations(L: Lines, r, m) -> None:
+    """Extraction yield and spans sent (fixed segmentation), recoverability on the omission sample, and clustering."""
+    L.head("Extraction, recoverability and clustering")
+    if SRC["mts"].exists():
+        y = json.loads(SRC["mts"].read_text()).get("extraction_yield") or {}
+        if y:
+            L.add("Prospective spans sent to the plan extractor", count(y["sent_20_chars_or_more"]), src=r("mts"),
+                  field="extraction_yield.sent_20_chars_or_more",
+                  note=(f"fixed segmentation: {count(y['prospective_spans'])} prospective spans, {y['under_20_chars']} under 20 "
+                        f"characters; {count(y['self_reports_sent'])} self-reports are sent besides"))
+            L.add("Spans sent that yield at least one plan unit", y["share_with_a_plan_unit"], *y["share_ci"],
+                  y["sent_20_chars_or_more"], unit="spans", src=r("mts"), field="extraction_yield.share_with_a_plan_unit")
+    rq = json.loads(SRC["rq2_json"].read_text())
+    om = (rq.get("recoverability") or {}).get("omission_sample")
+    if om:
+        f = om["f1_shell_types"]
+        L.add("Recoverability: probe type-count F1, shell-aware log types", f["mean"], *f["ci"], f["n"], src=r("rq2_json"),
+              field="recoverability.omission_sample.f1_shell_types",
+              note=(f"SD {num(f['sd'])}, median {num(f['median'])}; against the original log types "
+                    f"{num(om['f1_original_types']['mean'])}; the probe scored {count(om['n_rescored'])} sessions, "
+                    f"{om['n_outside_sessions_table']} of them outside the sessions table"))
+    icc = rq.get("icc_by_matcher")
+    if icc:
+        L.add(f"Repository ICC of omission, {matcher_label(m.primary, m.primary)}", icc[m.primary], n=rq["n_sessions"],
+              src=r("rq2_json"), field=f"icc_by_matcher.{m.primary}",
+              note=", ".join(f"{PLAIN[k]} {num(v)}" for k, v in icc.items() if k != m.primary))
 
 
 def main() -> int:

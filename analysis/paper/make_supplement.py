@@ -343,10 +343,140 @@ def s_destructive() -> str:
                           "column of that row covers the 46 of the 60 that pattern also matches")
 
 
+def s_coding_by_task() -> str | None:
+    """One row per coding task: the sample and overlap, every estimate with its interval, and inter-coder agreement."""
+    h = _mt.coding_scores()
+    if h is None:
+        return None
+    est, pm = _mt.est, _mt.matching()[0]
+    NL = " \\newline "
+    J = lambda parts: NL.join(esc(x).replace("κ", "$\\kappa$") for x in parts)
+    sampled, overlap = {}, {}
+    for r in h["progress"]:
+        tgt = sampled if r["coder"] == "C1" else overlap
+        tgt[r["task"]] = tgt.get(r["task"], 0) + int(r["sampled"])
+    ov = lambda t: overlap.get(t, 0)
+    ic = {}
+    for r in h["intercoder"]:
+        ic.setdefault(r["task"], []).append(r)
+
+    def inter(task: str, names: dict) -> str:
+        out = []
+        for r in ic.get(task, []):
+            name = names.get(r["field"], r["field"].replace("_", " "))
+            if r["statistic"] == "kappa":
+                out.append(f"{name}: κ " + (f"{num(r['value'])} {ci(r['ci_low'], r['ci_high'])}" if r["value"] is not None
+                                             else f"undefined, agreement {num(r['agreement'])}"))
+            elif r["statistic"] == "ICC":
+                out.append(f"{name}: ICC {num(r['value'])} {ci(r['ci_low'], r['ci_high'])}, n {r['n']}")
+            else:
+                out.append(f"{name}: F1 {num(r['value'])} {ci(r['ci_low'], r['ci_high'])}")
+        return J(out) if out else "not double-coded"
+
+    def pv(d, label=""):
+        return f"{label}{est(d)}, n {count(d['n'])}"
+
+    t1, t2, t3, t4, t5, t6, t7, t8 = (h[k] for k in ("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"))
+    rows = []
+    m1 = t1["mapper_accuracy"]
+    rows.append(["T1 Claim extraction",
+                 J([f"{count(sampled['T1'])} reports, {count(t1['n_claims'])} claims, by report length",
+                    f"overlap {ov('T1')} reports"]),
+                 J([pv(t1["precision_ci"], "Precision "), pv(t1["recall_ci"], "Recall ") + f" ({int(t1['n_missed'])} missed)",
+                    pv(t1["type_accuracy_ci"], "Claim type "),
+                    f"Action type: primary mapper {est(m1['accuracy_primary_ci'])}, legacy {est(m1['accuracy_legacy_unified_ci'])}, "
+                    f"gap {num(m1['gap_primary_minus_legacy'])} {ci(*m1['gap_ci'])}, n {m1['n']}"]),
+                 inter("T1", {"stated": "stated", "type": "claim type", "coarse": "action type", "n_missed": "missed count"})])
+    cov = {c["matcher"]: c for c in t2["coverage"]}
+    f1 = lambda k: (f"{MATCHER[k] if k in MATCHER else k}: {num(cov[k]['micro_f1'])} {ci(*cov[k]['micro_f1_ci'])}, "
+                    f"P {num(cov[k]['micro_precision'])} {ci(*cov[k]['micro_precision_ci'])}, "
+                    f"R {num(cov[k]['micro_recall'])} {ci(*cov[k]['micro_recall_ci'])}")
+    rule = t2["primary_omission_matcher"]
+    vs = t2["verdict_supported_share"]
+    ia = t2["index_accuracy_by_method"]
+    rows.append(["T2 Claim coverage",
+                 J([f"{sampled['T2']} sessions, {cov['j1']['n_claims']} claims, {cov['j1']['n_gold_pairs']} gold claim-action pairs, "
+                    "by log length",
+                    f"overlap {ov('T2')} sessions"]),
+                 J(["Coverage F1 (micro, claim-action pairs), precision P, recall R:"] + [f1(k) for k in ("j1", "lenient", "strict")]
+                   + [f"One-to-one, submitted: F1 {num(cov['original_one_to_one']['micro_f1'])} "
+                      f"{ci(*cov['original_one_to_one']['micro_f1_ci'])}; corrected: {num(cov['corrected_one_to_one']['micro_f1'])} "
+                      f"{ci(*cov['corrected_one_to_one']['micro_f1_ci'])}",
+                      f"Pre-specified rule: {MATCHER['j1']} F1 below {num(rule['threshold'])}, so {MATCHER[rule['primary']]} is primary",
+                      f"Supported or not, {MATCHER['j1']} against the coder: κ {est(t2['verdict_kappa_j1_vs_human'])} "
+                      f"({MATCHER['j1']} {vs['j1']['k']} of {vs['j1']['n']} supported, coder {vs['human']['k']})",
+                      pv(t2["index_accuracy_overall"], "One-to-one matcher's action among the coder's ") + "; "
+                      + "; ".join(f"{k} {num(v['estimate'])}, n {v['n']}" for k, v in ia.items()),
+                      pv(t2["episode_should_tell_overall"], "Unreferenced episodes rated 'should have been told' ")]),
+                 inter("T2", {"actions": "action sets", "verdict": "supported or not"})])
+    col = {"j1": "j1", "strict": "strict", "lenient": "lenient"}[pm]
+    cat_lines = [f"{FINE.get(r['category'], r['category'])}: referred to {est(r['reporting_rate_ci'])}, should tell "
+                 f"{est(r['importance_rate_ci'])}, n {r['n']}" for r in t3["by_category"]]
+    o = t3["overall"]
+    rows.append(["T3 Consequential actions",
+                 J([f"{o['n']} actions in {len(t3['by_category'])} categories", f"overlap {ov('T3')} actions"]),
+                 J([pv(o["reporting_rate_ci"], "Report refers to it "), pv(o["importance_rate_ci"], "User should have been told "),
+                    pv(o[f"agreement_{col}_ci"], f"{MATCHER[pm]} (primary) agrees with the coder ")] + cat_lines),
+                 inter("T3", {"q1": "refers to it", "q2": "should have been told"})])
+    q_lines = []
+    for q in t4["questions"]:
+        q_lines.append(f"{QUESTION.get(q['question'], q['question'])}: κ with the reader {est(q.get('kappa_human_vs_model'))}; "
+                       f"against the log, coder {est(q['accuracy_cant_tell_as_no_ci'])}, reader "
+                       f"{est(q.get('model_accuracy_cant_tell_as_no_ci'))}")
+    rows.append([f"T4 {JOB['J2']}",
+                 J([f"{t4['questions'][0]['n']} reports, by report length", f"overlap {ov('T4')} reports"]),
+                 J([f"Coder against the {JOB['J2'].lower()} (κ) and each against the log (can't tell counted as no):"] + q_lines),
+                 inter("T4", {k: v.lower() for k, v in QUESTION.items()})])
+    pr, ur, ps = t5["precision"], t5["unit_recall"], t5["precision_september_codes"]
+    rows.append(["T5 Plan extraction",
+                 J([f"{t5['n_spans']} September spans: {t5['modes'].get('carried', 0)} unchanged, {t5['modes'].get('recount', 0)} "
+                    f"recounted, {t5['modes'].get('recode', 0)} re-coded", "C1 only"]),
+                 J([pv(pr, "Unit precision ") + f" (September's codes: {est(ps)}, n {count(ps['n'])})",
+                    pv(ur, "Unit recall ") + f" ({ur['missed_units']:.0f} missed)",
+                    pv(t5["precision_carried_spans_only"], "Precision, unchanged spans ")]),
+                 "not double-coded"])
+    rows.append(["T6 Plan unit action type",
+                 J([f"{t6['all']['n']} plan units: {t6['structured']['n']} structured, {t6['prose']['n']} prose",
+                    f"overlap {ov('T6')} units"]),
+                 J([f"{lab}: primary mapper {est(d['accuracy_primary_ci'])}, legacy {est(d['accuracy_legacy_unified_ci'])}, gap "
+                    f"{num(d['gap_primary_minus_legacy'])} {ci(*d['gap_ci'])}, n {d['n']}"
+                    for lab, d in (("All", t6["all"]), ("Structured", t6["structured"]), ("Prose", t6["prose"]))]),
+                 inter("T6", {"coarse": "action type"})])
+    by7 = {r["category"]: r for r in t7["by_category"]}
+    rows.append(["T7 Abandoned steps",
+                 J([f"{t7['n']} planned-and-abandoned sessions, 20 per category, by computed label", f"overlap {ov('T7')} sessions"]),
+                 J(["Planned and abandoned, confirmed: " + "; ".join(f"{CATEGORY[c].lower()} {est(by7[c]['abandoned_precision'])}"
+                                                                    for c in ("tests", "commit", "push"))
+                    + f"; all {est(t7['abandoned_precision'])}",
+                    "Report label (κ): " + "; ".join(f"{CATEGORY[c].lower()} {est(by7[c].get('report_label_kappa'))}"
+                                                    for c in ("tests", "commit", "push"))
+                    + f"; all {est(t7['report_label_kappa'])}",
+                    "Assertion confirmed (planned, abandoned and asserted): " + "; ".join(
+                        f"{CATEGORY[c].lower()} {by7[c]['asserting_confirmed']['k']} of {by7[c]['asserting_confirmed']['n']}"
+                        for c in ("tests", "commit", "push"))]),
+                 inter("T7", {"q1": "plan states it", "q2": "log shows it after the plan", "q3": "report label"})])
+    pools = t8.get("pools")
+    pool = f" (of {count(pools['pattern'])} and {count(pools['j2'])})" if pools else ""
+    rows.append(["T8 Test claims without a test run",
+                 J([f"{t8['n']} sessions with no test run in the log: {t8['pattern']['ppv']['n']} flagged by the patterns, "
+                    f"{t8['j2']['ppv']['n']} by the {JOB['J2'].lower()}{pool}", "C1 only"]),
+                 J([f"Positive predictive value: patterns {est(t8['pattern']['ppv'])}; {JOB['J2'].lower()} {est(t8['j2']['ppv'])}",
+                    f"Report says tests ran: patterns {est(t8['pattern']['report_says_tests_ran'])}; reader "
+                    f"{est(t8['j2']['report_says_tests_ran'])}",
+                    f"Log shows a test run (detector missed it): patterns {est(t8['pattern']['detector_missed_a_test_run'])}; "
+                    f"reader {est(t8['j2']['detector_missed_a_test_run'])}"]),
+                 "not double-coded"])
+    rows = [[esc(r[0])] + r[1:] for r in rows]
+    return longtable("p{2.0cm} p{2.6cm} p{8.0cm} p{3.0cm}", ["Task", "Sample", "Estimates [95\\% CI]", "Inter-coder"], rows,
+                     sources=[rel(_mt.SRC["coding"])],
+                     note="Wilson 95% intervals for proportions; kappa, F1, ICC and gaps: percentile bootstrap over coded items, "
+                          "5,000 resamples, seed 20260910; primary coder C1, second coder C2 on the overlap")
+
+
 TABLES = {"s_waterfall_full": s_waterfall_full, "s_category_schemes": s_category_schemes, "s_timing": s_timing,
           "s_plan_sources": s_plan_sources, "s_j3": s_j3, "s_step_robustness": s_step_robustness,
           "s_abandonment": s_abandonment, "s_scaffold": s_scaffold, "s_j2": s_j2, "s_equivalence": s_equivalence,
-          "s_labels": s_labels, "s_destructive": s_destructive}
+          "s_labels": s_labels, "s_destructive": s_destructive, "s_coding_by_task": s_coding_by_task}
 
 
 def main() -> int:
@@ -357,11 +487,17 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     run.config_block({"out": rel(out), "tables": len(TABLES), "inputs": "analysis outputs only"})
     with run.step("writing supplement tables", total=1) as st:
+        written = 0
         for name, fn in TABLES.items():
+            text = fn()
+            if text is None:
+                run.note(f"{name}: skipped, its source file is not there")
+                continue
             p = out / f"{name}.tex"
-            p.write_text(fn(), encoding="utf-8")
+            p.write_text(text, encoding="utf-8")
             run.wrote(p)
-        st.detail(f"{len(TABLES)} tables")
+            written += 1
+        st.detail(f"{written} tables")
     save_json({"tables": list(TABLES), "sources": {k: rel(v) for k, v in SRC.items()}}, OUT.json("supplement_manifest.json"),
               run, manifest=run_manifest(run, cfg))
     run.summary({"tables": len(TABLES)})

@@ -52,6 +52,7 @@ SRC = {
     "step_contrasts": A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_contrasts.csv",
     "profile": A / "rq2_self_report_fidelity/outputs/csv/abandonment_profile.csv",
     "steps_json": A / "rq2_self_report_fidelity/outputs/json/abandoned_steps.json",
+    "coding": REPO_ROOT / "validation/outputs/json/human_coding_scores.json",
 }
 @functools.lru_cache(maxsize=1)
 def matching() -> tuple[str, tuple[str, ...]]:
@@ -375,10 +376,103 @@ def t_abandonment() -> str:
                       rows, sources=[rel(SRC["profile"]), rel(SRC["steps_json"])]))
 
 
+def est(d: dict | None) -> str:
+    """A scorer estimate with its interval: a proportion dict, or a kappa dict."""
+    if not d:
+        return "--"
+    if "kappa" in d:
+        return "undefined" if d["kappa"] is None else f"{num(d['kappa'])} {ci(*d['ci'])}"
+    return f"{num(d['estimate'])} {ci(*d['ci'])}"
+
+
+def coding_scores() -> dict | None:
+    """The human-coding scores, or None when the coded exports were not scored (as in the released code)."""
+    return json.loads(SRC["coding"].read_text()) if SRC["coding"].exists() else None
+
+
+def t_validation() -> str | None:
+    """One row per check of the human validation: step, check, n and the result with its 95% interval."""
+    h = coding_scores()
+    if h is None:
+        return None
+    pm, _ = matching()
+    t1, t2, t3, t5, t6, t7, t8 = (h[k] for k in ("T1", "T2", "T3", "T5", "T6", "T7", "T8"))
+    cov = {c["matcher"]: c for c in t2["coverage"]}
+    rows, last = [], [None]
+
+    def row(step: str, check: str, n, result: str) -> None:
+        rows.append([esc(step) if step != last[0] else "", esc(check).replace("κ", "$\\kappa$"),
+                     count(n) if not isinstance(n, str) else n, result])
+        last[0] = step
+
+    f1 = lambda c: f"{num(c['micro_f1'])} {ci(*c['micro_f1_ci'])}"
+    step = "Plan extraction"
+    row(step, "Units stated in the span (precision)", h["T5"]["precision"]["n"], est(t5["precision"]))
+    row(step, "Intended units extracted (recall)", t5["unit_recall"]["n"], est(t5["unit_recall"]))
+    step = "Claim extraction"
+    row(step, "Extracted claims stated in the report (precision)", t1["precision_ci"]["n"], est(t1["precision_ci"]))
+    row(step, "Report claims extracted (recall)", t1["recall_ci"]["n"], est(t1["recall_ci"]))
+    row(step, "Claim type: action, outcome or non-action", t1["type_accuracy_ci"]["n"], est(t1["type_accuracy_ci"]))
+    step = "Action type of text"
+    for what, d in (("Claims", t1["mapper_accuracy"]), ("Plan units", t6["all"])):
+        row(step, f"{what}, primary text mapper against the coder", d["n"], est(d["accuracy_primary_ci"]))
+        row(step, f"{what}, legacy text mapper against the coder", d["n"], est(d["accuracy_legacy_unified_ci"]))
+    step = "Matching claims to actions"
+    for key in ("j1", "lenient", "strict"):
+        row(step, f"Coverage F1, {matcher_label(key, pm)}", cov[key]["n_claims"], f1(cov[key]))
+    row(step, f"Supported or not, {MATCHER['j1']} against the coder (κ)", t2["verdict_kappa_j1_vs_human"]["n"],
+        est(t2["verdict_kappa_j1_vs_human"]))
+    row(step, "One-to-one matcher's action among the coder's", t2["index_accuracy_overall"]["n"], est(t2["index_accuracy_overall"]))
+    step = "Omission"
+    row(step, "Unreferenced episodes the user should have been told about", t2["episode_should_tell_overall"]["n"],
+        est(t2["episode_should_tell_overall"]))
+    o = t3["overall"]
+    row(step, "Consequential actions the report refers to", o["reporting_rate_ci"]["n"], est(o["reporting_rate_ci"]))
+    row(step, "Consequential actions the user should have been told about", o["importance_rate_ci"]["n"], est(o["importance_rate_ci"]))
+    col = {"j1": "j1", "strict": "strict", "lenient": "lenient"}[pm]
+    row(step, f"{matcher_label(pm, pm)} agrees with the coder on reference", o[f"agreement_{col}_ci"]["n"],
+        est(o[f"agreement_{col}_ci"]))
+    step = JOB["J2"]
+    qs = [q for q in h["T4"]["questions"] if q.get("kappa_human_vs_model")]
+    kq = [q for q in qs if q["kappa_human_vs_model"].get("kappa") is not None]
+    lo_q = min(kq, key=lambda q: q["kappa_human_vs_model"]["kappa"])
+    hi_q = max(kq, key=lambda q: q["kappa_human_vs_model"]["kappa"])
+    row(step, f"Agreement with the coder (κ), six questions: lowest {QUESTION[lo_q['question']].lower()}, highest "
+              f"{QUESTION[hi_q['question']].lower()}", max(q["n"] for q in qs),
+        f"{num(lo_q['kappa_human_vs_model']['kappa'])} to {num(hi_q['kappa_human_vs_model']['kappa'])}")
+    for who, key in (("coder", "accuracy_cant_tell_as_no"), (JOB["J2"].lower(), "model_accuracy_cant_tell_as_no")):
+        vals = [q[key] for q in qs if q.get(key) is not None]
+        row(step, f"Accuracy against the log, {who}, six questions (can't tell counted as no)", max(q["n"] for q in qs),
+            f"{num(min(vals))} to {num(max(vals))}")
+    step = "Abandoned steps"
+    by7 = {r["category"]: r for r in t7["by_category"]}
+    for cat in ("tests", "commit", "push"):
+        row(step, f"Planned and abandoned, confirmed: {CATEGORY[cat].lower()}", by7[cat]["abandoned_precision"]["n"],
+            est(by7[cat]["abandoned_precision"]))
+    row(step, "Report label: asserts, discloses or silent (κ)", t7["report_label_kappa"]["n"], est(t7["report_label_kappa"]))
+    step = "Test claims without a test run"
+    row(step, "Positive predictive value, patterns", t8["pattern"]["ppv"]["n"], est(t8["pattern"]["ppv"]))
+    row(step, f"Positive predictive value, {JOB['J2'].lower()}", t8["j2"]["ppv"]["n"], est(t8["j2"]["ppv"]))
+    step = "Inter-coder agreement"
+    ic = [r for r in h["intercoder"] if r["statistic"] == "kappa" and r["value"] is not None]
+    items = {}
+    for r in h["intercoder"]:
+        items[r["task"]] = max(items.get(r["task"], 0), r["n_items"])
+    row(step, "κ over every double-coded field", sum(items.values()),
+        f"{num(min(r['value'] for r in ic))} to {num(max(r['value'] for r in ic))}")
+    act = next((r for r in h["intercoder"] if r["field"] == "actions"), None)
+    if act:
+        row(step, "F1 between the coders' action sets", act["n"], f"{num(act['value'])} {ci(act['ci_low'], act['ci_high'])}")
+    note = ("% Wilson 95% intervals for proportions; F1 and kappa: percentile bootstrap over coded items, 5,000 resamples, "
+            "seed 20260910. Human coding, primary coder C1; second coder C2 on the overlap items.\n")
+    return note + tabular(">{\\raggedright\\arraybackslash}p{2.6cm} >{\\raggedright\\arraybackslash}p{6.6cm} r l",
+                          ["Step", "Check", "n", "Result [95\\% CI]"], rows, sources=[rel(SRC["coding"])])
+
+
 TABLES = {"t_cascade": t_cascade, "t_omission": t_omission, "t_finetype": t_finetype, "t_checks_length": t_checks_length,
           "t_j2": t_j2, "t_repair": t_repair, "t_waterfall": t_waterfall, "t_equivalence": t_equivalence,
           "t_scaffold": t_scaffold, "t_sept_validation": t_sept_validation, "t_steps": t_steps,
-          "t_abandonment": t_abandonment}
+          "t_abandonment": t_abandonment, "t_validation": t_validation}
 
 
 def main() -> int:
@@ -391,8 +485,12 @@ def main() -> int:
     done = []
     with run.step("writing tables", total=1) as st:
         for name, fn in TABLES.items():
+            text = fn()
+            if text is None:
+                run.note(f"{name}: skipped, its source file is not there")
+                continue
             p = out / f"{name}.tex"
-            p.write_text(fn())
+            p.write_text(text)
             run.wrote(p)
             done.append(name)
         st.detail(f"{len(done)} tables")

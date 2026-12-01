@@ -21,6 +21,7 @@ from src.measures import (                                          # noqa: E402
     Spec, build_sequences, compute, fit_block, load_tables, null_distribution, null_summary, plan_table, session_repo,
 )
 from src.paths import DATA_INTERIM, DATA_PROCESSED, DATA_RAW, Outputs, rel  # noqa: E402
+from src.stats_utils import wilson_ci                               # noqa: E402
 
 OUT = Outputs(__file__)
 TIMING = ["div_time", "div_window", "div_initial", "div_pooled"]
@@ -59,6 +60,25 @@ def type_changes(t) -> tuple[pd.DataFrame, pd.DataFrame]:
             change.append({"unit": unit, "from": a, "to": b, "n_units": len(texts), "n_changed": int(n),
                            "share_changed": float(n / max(len(texts), 1))})
     return pd.DataFrame(dist), pd.DataFrame(change)
+
+
+def extraction_yield() -> dict:
+    """Prospective spans sent to the plan extractor (fixed segmentation) and the share that yielded a plan unit."""
+    sp, pu = DATA_INTERIM / "narrative_spans_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"
+    if not (sp.exists() and pu.exists()):
+        return {}
+    spans = pd.read_parquet(sp, columns=["session_id", "turn_number", "span_role", "content"])
+    long_enough = spans.content.fillna("").str.len() >= 20
+    pro = spans[spans.span_role == "prospective"]
+    sent = pro[long_enough[pro.index]]
+    units = pd.read_parquet(pu, columns=["session_id", "turn_number", "source"])
+    prose = units[units.source == "prose"][["session_id", "turn_number"]].drop_duplicates()
+    has = sent.set_index(["session_id", "turn_number"]).index.isin(pd.MultiIndex.from_frame(prose))
+    lo, hi = wilson_ci(int(has.sum()), len(sent))
+    return {"prospective_spans": int(len(pro)), "sent_20_chars_or_more": int(len(sent)),
+            "under_20_chars": int(len(pro) - len(sent)), "sent_with_a_plan_unit": int(has.sum()),
+            "share_with_a_plan_unit": float(has.mean()) if len(sent) else None, "share_ci": [lo, hi],
+            "self_reports_sent": int((long_enough & (spans.span_role == "retrospective")).sum())}
 
 
 def _population() -> set | None:
@@ -196,7 +216,8 @@ def main() -> int:
                "paper_rule_both_sources_f1_mean": float(np.mean(paper_f1)) if paper_f1 else None,
                "paper_rule_both_sources_f1_sd": float(np.std(paper_f1, ddof=1)) if len(paper_f1) > 1 else None,
                "text_typed_log": text_rows, "timing": timing.to_dict("records"),
-               "sources": source_rows, "source_nulls": source_nulls, "timing_and_text_log_nulls": variant_null_rows}
+               "sources": source_rows, "source_nulls": source_nulls, "timing_and_text_log_nulls": variant_null_rows,
+               "extraction_yield": extraction_yield()}
         save_json(res, OUT.json("mapper_timing_source.json"), run, manifest=run_manifest(run, cfg, inputs=[needed]))
         L = ["=" * 78, "  MAPPER, TIMING AND SOURCE VARIANTS", "=" * 78, "",
              f"  mapper agreement (primary): imperative {agree_imp:.3f}, past tense {agree_past:.3f}",

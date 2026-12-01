@@ -462,6 +462,16 @@ def main() -> int:
         rescored, recov = pd.DataFrame(), {}
         if not args.no_probe_rescore:
             rescored, recov = rescore_probe(cfg, run, args, st)
+        if len(rescored):
+            in_om = rescored[rescored.session_id.isin(set(scored.session_id))]
+            recov["omission_sample"] = {"n_rescored": int(len(rescored)), "n_in_omission_sample": int(len(in_om)),
+                                        "n_outside_sessions_table": int((~rescored.session_id.isin(set(sess.session_id))).sum()),
+                                        "n_omission_sessions_without_probe": int(len(set(scored.session_id) - set(rescored.session_id)))}
+            for col in ("f1_shell_types", "f1_original_types"):
+                v = in_om[col].dropna()
+                m_, lo_, hi_ = bootstrap_ci(v, n=cfg.stats.bootstrap_resamples, seed=seed)
+                recov["omission_sample"][col] = {"n": int(len(v)), "mean": m_, "ci": [lo_, hi_], "sd": float(v.std()),
+                                                 "median": float(v.median())}
         if "reconstruction_f1" in scored and args.outcome in scored and scored.reconstruction_f1.notna().sum() > 30:
             covs = [c for c in ("turn_count", "n_actions_total", "n_claims") if c in scored and scored[c].notna().any()]
             f_rec = ols_clustered("reconstruction_f1 ~ " + " + ".join([args.outcome] + covs),
