@@ -71,9 +71,9 @@ def write(fig, name: str, out: pathlib.Path, data: pd.DataFrame, facts: dict, ru
 def fig_omission(out, run) -> None:
     v = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_omission_variants.csv").set_index("column")
     s = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_session_level_type_omission.csv")
-    p = load_config().matching.primary
-    s = s[s.matcher == p].set_index("fine_type")
-    matchers = [(matcher_label(k, p), k) for k in ("1to1", "strict", "lenient", "j1")]
+    pm = load_config().matching.primary
+    s = s[s.matcher == pm].set_index("fine_type")
+    matchers = [(matcher_label(k, pm), k) for k in ("1to1", "strict", "lenient", "j1")]
     rows = []
     for label, key in matchers:
         for level, col in (("action", f"omission_{key}"), ("episode", f"omission_episode_{key}")):
@@ -109,9 +109,9 @@ def fig_omission(out, run) -> None:
     b.set_yticks(yb, [f"{r.label} (n={r.n:,})" for r in db.itertuples()])
     b.invert_yaxis()
     b.set_xlim(0, 1)
-    b.set_xlabel(f"Sessions with none of these actions\nreferred to ({MATCHER[p][0].lower() + MATCHER[p][1:]})")
+    b.set_xlabel(f"Sessions with none of these actions\nreferred to ({MATCHER[pm][0].lower() + MATCHER[pm][1:]})")
     panel(b, "b")
-    pa, pe = v.loc[f"omission_{p}", "mean"], v.loc[f"omission_episode_{p}", "mean"]
+    pa, pe = v.loc[f"omission_{pm}", "mean"], v.loc[f"omission_episode_{pm}", "mean"]
     act = da[da.level == "action"].estimate
     types = db[~db.internal.isin(["consequential", "irreversible"])]
     codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
@@ -120,13 +120,13 @@ def fig_omission(out, run) -> None:
                                                "n_matches": int(len(codes)), "coded_by": "assistant-coded",
                                                "source": "validation/irreversible_precision_codes.csv"},
              "panels": {
-        "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc[f"omission_{p}", "n"]),
+        "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc[f"omission_{pm}", "n"]),
               "values": da[["label", "level", "estimate", "ci_low", "ci_high"]].to_dict("records")},
-        "b": {"x": "share of sessions with none covered, 0 to 1", "y": "action type", "matcher": MATCHER[p],
+        "b": {"x": "share of sessions with none covered, 0 to 1", "y": "action type", "matcher": MATCHER[pm],
               "values": db[["label", "estimate", "ci_low", "ci_high", "n"]].to_dict("records")}},
         "pattern": (f"Action-level omission ranges from {act.min():.3f} to {act.max():.3f} across matchers"
                     f"{', so every matcher leaves most actions unreferenced' if act.min() > 0.5 else ''}; under the primary "
-                    f"matcher ({MATCHER[p]}) it is {pe:.3f} at episode level against {pa:.3f} at action level. Among action "
+                    f"matcher ({MATCHER[pm]}) it is {pe:.3f} at episode level against {pa:.3f} at action level. Among action "
                     f"types, sessions most often "
                     f"have some {types.loc[types.estimate.idxmin(), 'label']} action covered "
                     f"({types.estimate.min():.3f} none covered) and least often some "
@@ -139,8 +139,8 @@ def fig_omission(out, run) -> None:
 def fig_length(out, run) -> None:
     """Supplement: (a) the three mention measures, (b) the two omission measures, by session-length tercile."""
     d = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_length_tercile_ci.csv")
-    p = load_config().matching.primary
-    om, cons = f"action omission ({p})", f"consequential none covered ({p})"
+    pm = load_config().matching.primary
+    om, cons = f"action omission ({pm})", f"consequential none covered ({pm})"
     panels = {"a": ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one"],
               "b": [om, cons]}
     order = panels["a"] + panels["b"]
@@ -167,7 +167,7 @@ def fig_length(out, run) -> None:
     pivot = d.pivot(index="measure", columns="length_tercile", values="estimate").reindex(order)[terc]
     codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
     facts = {"figure": "fig_length", "placement": "supplement",
-             "panels": {"a": "the three mention measures", "b": f"the two omission measures ({MATCHER[p]}, primary)"},
+             "panels": {"a": "the three mention measures", "b": f"the two omission measures ({MATCHER[pm]}, primary)"},
              "x": "session-length tercile (short, medium, long)", "y": "share, 0 to 1",
              "destructive_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
                                                "n_matches": int(len(codes)), "coded_by": "assistant-coded"},
