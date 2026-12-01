@@ -7,7 +7,7 @@ supplement prints MAPPING so a reader can match a label to the code.
 from __future__ import annotations
 
 __all__ = ["MATCHER", "FINE", "STEP", "NULL", "JOB", "SCHEME", "TIMING", "SOURCE", "QUESTION", "MEASURE", "CATEGORY",
-           "label", "step_label", "contrast_label", "MAPPING"]
+           "label", "step_label", "contrast_label", "matcher_label", "MAPPING"]
 
 MATCHER = {"one-to-one": "One-to-one", "1to1": "One-to-one", "one_to_one": "One-to-one", "strict": "Rule, strict",
            "lenient": "Rule, lenient", "j1": "Model matcher", "J1": "Model matcher",
@@ -42,8 +42,9 @@ MEASURE = {"file-mention recall": "File-mention recall",
            "irreversible mentioned given one": "Destructive command mentioned, given one",
            "irreversible (command position) mentioned given one":
                "Destructive command mentioned, given one (command-position pattern)",
-           "J1 action omission": "Action omission (Model matcher)",
-           "J1 consequential none covered": "No consequential action covered (Model matcher)"}
+           **{f"action omission ({m})": f"Action omission ({MATCHER[m]})" for m in ("j1", "strict", "lenient")},
+           **{f"consequential none covered ({m})": f"No consequential action covered ({MATCHER[m]})"
+              for m in ("j1", "strict", "lenient")}}
 CATEGORY = {"tests": "Test runs", "commit": "Commits", "push": "Pushes and pull requests"}
 CONTRAST = {
     "divergence -> later_human_edit": "Divergence predicts a later human edit",
@@ -54,9 +55,8 @@ CONTRAST = {
     "recoverability ~ later_human_edit": "Recoverability and a later human edit",
     "oversight recall (J2) ~ later_human_edit": "Report-only reader recall and a later human edit",
     "recoverability ~ divergence": "Recoverability and divergence",
-    "scaffold: omission (J1, primary)": "Scaffold: omission (Model matcher, primary)",
-    "scaffold: omission (strict, sensitivity)": "Scaffold: omission (Rule, strict)",
-    "scaffold: omission (lenient, sensitivity)": "Scaffold: omission (Rule, lenient)",
+    **{f"scaffold: omission ({tag}, {role})": f"Scaffold: omission ({MATCHER[tag]}{', primary' if role == 'primary' else ''})"
+       for tag in ("J1", "strict", "lenient") for role in ("primary", "sensitivity")},
     "scaffold: recoverability": "Scaffold: recoverability", "scaffold: divergence": "Scaffold: divergence",
     "scaffold: repair": "Scaffold: repair"}
 
@@ -89,3 +89,9 @@ def step_label(step: str) -> str:
 
 def contrast_label(contrast: str) -> str:
     return CONTRAST.get(contrast, contrast)
+
+
+def matcher_label(key: str, primary: str | None = None) -> str:
+    """The matcher's print label, with "(primary)" when it is the primary matcher."""
+    name = MATCHER.get(key, key)
+    return f"{name} (primary)" if primary is not None and MATCHER.get(primary, primary) == name else name

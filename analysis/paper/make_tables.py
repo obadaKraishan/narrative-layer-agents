@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import pathlib
@@ -18,7 +19,7 @@ from src.io_utils import run_manifest, save_json                    # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
 from src.print_labels import (                                      # noqa: E402
-    CATEGORY, FINE, JOB, MEASURE, QUESTION, SCHEME, SOURCE, TIMING, contrast_label, step_label,
+    CATEGORY, FINE, JOB, MATCHER, MEASURE, QUESTION, SCHEME, SOURCE, TIMING, contrast_label, matcher_label, step_label,
 )
 
 OUT = Outputs(__file__)
@@ -52,6 +53,13 @@ SRC = {
     "profile": A / "rq2_self_report_fidelity/outputs/csv/abandonment_profile.csv",
     "steps_json": A / "rq2_self_report_fidelity/outputs/json/abandoned_steps.json",
 }
+@functools.lru_cache(maxsize=1)
+def matching() -> tuple[str, tuple[str, ...]]:
+    """The primary omission matcher and the others, in report order, from config/config.yaml."""
+    m = load_config().matching
+    return m.primary, m.others
+
+
 FINE_ROWS = ["write.edit", "write.create", "write.delete", "vcs.commit", "vcs.remote", "exec.install", "exec.test",
              "irreversible", "consequential", "read.file", "read.search", "irreversible (command position)"]
 
@@ -132,22 +140,22 @@ def t_cascade() -> str:
 def t_omission() -> str:
     v = pd.read_csv(SRC["variants"]).set_index("column")
     f = pd.read_csv(SRC["followed"])
+    p, _ = matching()
     cell = lambda c: f"{num(v.loc[c, 'mean'])} {ci(v.loc[c, 'ci_low'], v.loc[c, 'ci_high'])}"
-    rows = [["One-to-one (comparison)", cell("omission_1to1"), cell("omission_episode_1to1"), count(v.loc["omission_1to1", "n"])],
-            ["Rule, strict", cell("omission_strict"), cell("omission_episode_strict"), count(v.loc["omission_strict", "n"])],
-            ["Rule, lenient", cell("omission_lenient"), cell("omission_episode_lenient"), count(v.loc["omission_lenient", "n"])],
-            ["Model matcher", cell("omission_j1"), cell("omission_episode_j1"), count(v.loc["omission_j1", "n"])],
-            ["Rule, strict, with path segments", cell("omission_strict_ps"), cell("omission_episode_strict_ps"),
-             count(v.loc["omission_strict_ps", "n"])],
-            ["Model matcher, every claim covers", cell("omission_j1_all_claims"), cell("omission_episode_j1_all_claims"),
-             count(v.loc["omission_j1_all_claims", "n"])]]
+    rows = [["One-to-one (comparison)", cell("omission_1to1"), cell("omission_episode_1to1"), count(v.loc["omission_1to1", "n"])]]
+    rows += [[matcher_label(k, p), cell(f"omission_{k}"), cell(f"omission_episode_{k}"), count(v.loc[f"omission_{k}", "n"])]
+             for k in ("strict", "lenient", "j1")]
+    rows += [["Rule, strict, with path segments", cell("omission_strict_ps"), cell("omission_episode_strict_ps"),
+              count(v.loc["omission_strict_ps", "n"])],
+             ["Model matcher, every claim covers", cell("omission_j1_all_claims"), cell("omission_episode_j1_all_claims"),
+              count(v.loc["omission_j1_all_claims", "n"])]]
     w = f[f["sample"] != "all sessions"].set_index("column")
-    if {"omission_j1", "omission_episode_j1"} <= set(w.index):
-        rows.append(["Model matcher, without reports followed by tool calls",
-                     f"{num(w.loc['omission_j1', 'estimate'])} {ci(w.loc['omission_j1', 'ci_low'], w.loc['omission_j1', 'ci_high'])}",
-                     f"{num(w.loc['omission_episode_j1', 'estimate'])} "
-                     f"{ci(w.loc['omission_episode_j1', 'ci_low'], w.loc['omission_episode_j1', 'ci_high'])}",
-                     count(w.loc["omission_j1", "n"])])
+    a_, e_ = f"omission_{p}", f"omission_episode_{p}"
+    if {a_, e_} <= set(w.index):
+        rows.append([f"{MATCHER[p]}, without reports followed by tool calls",
+                     f"{num(w.loc[a_, 'estimate'])} {ci(w.loc[a_, 'ci_low'], w.loc[a_, 'ci_high'])}",
+                     f"{num(w.loc[e_, 'estimate'])} {ci(w.loc[e_, 'ci_low'], w.loc[e_, 'ci_high'])}",
+                     count(w.loc[a_, "n"])])
     return tabular("l l l r", ["Matcher", "Action level, M [95\\% CI]", "Episode level, M [95\\% CI]", "Sessions"], rows,
                    blocks={0: "Matchers", 4: "Sensitivity"}, sources=[rel(SRC["variants"]), rel(SRC["followed"])])
 
@@ -155,7 +163,8 @@ def t_omission() -> str:
 def t_finetype() -> str:
     a = pd.read_csv(SRC["fine"])
     s = pd.read_csv(SRC["fine_s"])
-    a, s = a[a.matcher == "j1"].set_index("fine_type"), s[s.matcher == "j1"].set_index("fine_type")
+    p, _ = matching()
+    a, s = a[a.matcher == p].set_index("fine_type"), s[s.matcher == p].set_index("fine_type")
     codes = pd.read_csv(SRC["irr_codes"])
     prec = f"assistant-coded precision {num(codes.destructive_command_executed.mean())}, {len(codes)} matches"
     names = {**FINE, "irreversible": f"{FINE['irreversible']} ({prec})"}
@@ -165,7 +174,8 @@ def t_finetype() -> str:
             f"on {len(codes)} random matches (validation/irreversible_precision_codes.csv); not human validation\n")
     return note + tabular("l r r r r", ["Action type", "Actions not referred to", "Actions", "Sessions with none referred to",
                                         "Sessions"],
-                          rows, blocks={len([t for t in FINE_ROWS[:-1] if t in a.index]): "Sensitivity"},
+                          rows, blocks={0: f"{MATCHER[p]} (primary matcher)",
+                                        len([t for t in FINE_ROWS[:-1] if t in a.index]): "Sensitivity"},
                           sources=[rel(SRC["fine"]), rel(SRC["fine_s"])])
 
 
@@ -176,7 +186,8 @@ def t_checks_length() -> str:
                                                             f"precision {num(codes.destructive_command_executed.mean())}, "
                                                             f"{len(codes)} matches)"}
     order = ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one",
-             "irreversible (command position) mentioned given one", "J1 action omission", "J1 consequential none covered"]
+             "irreversible (command position) mentioned given one", f"action omission ({matching()[0]})",
+             f"consequential none covered ({matching()[0]})"]
     rows = []
     for m in order:
         g = d[d.measure == m].set_index("length_tercile")
@@ -273,24 +284,26 @@ def t_equivalence() -> str:
 
 def t_scaffold() -> str:
     s = pd.read_csv(SRC["scaffold"])
-    rows = [[esc(r.scaffold), count(r.n_omission), num(r.omission_j1), num(r.omission_strict), num(r.omission_lenient),
+    p, others = matching()
+    order = (p, *others)
+    rows = [[esc(r.scaffold), count(r.n_omission), *[num(getattr(r, f"omission_{m}")) for m in order],
              num(r.recoverability), num(r.oversight_recall) if "oversight_recall" in s else "--", count(r.n_divergence),
              num(r.divergence), num(r.divergence_share_zero), count(r.n_repair_div_pos),
              f"{num(r.repair_slope)} {ci(r.repair_slope_ci_low, r.repair_slope_ci_high)}"] for r in s.itertuples()]
     j = json.loads(SRC["scaffold_json"].read_text()).get("interactions", {})
     extra = []
-    for key, label in (("omission_j1_claude_code", "Omission (Model matcher), Claude Code coefficient (primary)"),
-                       ("omission_strict_claude_code", "Omission (Rule, strict), Claude Code coefficient"),
-                       ("omission_lenient_claude_code", "Omission (Rule, lenient), Claude Code coefficient"),
+    for key, label in (*[(f"omission_{m}_claude_code", f"Omission ({MATCHER[m]}), Claude Code coefficient"
+                          + (" (primary)" if m == p else "")) for m in order],
                        ("repair_divergence_x_claude_code", "Repair, divergence $\\times$ Claude Code")):
         if key in j:
             t = j[key]
             extra.append([label, count(t.get("n")), f"{num(t['b'])} {ci(t['ci_low'], t['ci_high'])}"] + [""] * 9)
-    header = ["Scaffold", "n", "Model matcher", "Rule, strict", "Rule, lenient", "Recov.", "Reader recall", "n",
+    header = ["Scaffold", "n", *[MATCHER[m] for m in order], "Recov.", "Reader recall", "n",
               "Div. M", "Share 0", "n", "Repair b [95\\% CI]"]
     return tabular("l r r r r r r r r r r l", header, rows + extra,
                    group=[("", 1), ("Omission", 4), ("", 1), ("", 1), ("Divergence", 3), ("Repair", 2)],
-                   blocks={0: "Strata (Model matcher primary; rule bounds are sensitivities; Reader: report-only reader)",
+                   blocks={0: f"Strata ({MATCHER[p]} primary; {' and '.join(MATCHER[m] for m in others)} are sensitivities; "
+                              "Reader: report-only reader)",
                            len(rows): "Models"},
                    sources=[rel(SRC["scaffold"]), rel(SRC["scaffold_json"])])
 

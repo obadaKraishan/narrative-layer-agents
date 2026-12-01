@@ -16,7 +16,7 @@ import pandas as pd  # noqa: E402
 
 from src.config import load_config                                  # noqa: E402
 from src.coverage import CONSEQUENTIAL                              # noqa: E402
-from src.print_labels import CATEGORY, FINE, JOB, NULL, QUESTION, contrast_label  # noqa: E402
+from src.print_labels import CATEGORY, FINE, JOB, MATCHER, NULL, QUESTION, contrast_label, matcher_label  # noqa: E402
 from src.io_utils import run_manifest, save_json                    # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
@@ -118,19 +118,22 @@ def build() -> Lines:
           om["mean_claims_per_report_with_a_claim"], n=om["n_reports_with_a_claim"], unit="reports", src=r("rq2_json"),
           field="sample_descriptives.omission_sample.mean_claims_per_report_with_a_claim")
 
+    m = load_config().matching
     L.head("Coverage (1 − omission)")
     for level, pre in (("action level", "omission_"), ("episode level", "omission_episode_")):
-        for key, name in (("j1", "Model matcher (primary)"), ("strict", "Rule, strict"), ("lenient", "Rule, lenient")):
-            row = v.loc[pre + key]
+        for key in (m.primary, *m.others):
+            name, row = matcher_label(key, m.primary), v.loc[pre + key]
             L.add(f"Coverage, {level}, {name}", 1 - row["mean"], 1 - row.ci_high, 1 - row.ci_low, row.n, src=r("variants"),
                   field=f"1 − {pre + key}")
 
     f = pd.read_csv(SRC["followed"])
-    cons = f[(f["column"] == "j1_consequential_none") & (f["sample"] == "all sessions")].iloc[0]
     L.head("Consequential actions")
-    L.add("Sessions in which no consequential action is referred to (Model matcher)", cons.estimate, cons.ci_low, cons.ci_high,
-          cons.n, src=r("followed"), field="j1_consequential_none, all sessions",
-          note=f"consequential actions: {', '.join(FINE[t].lower() for t in CONSEQUENTIAL)} and destructive commands")
+    for key in (m.primary, *m.others):
+        cons = f[(f["column"] == f"{key}_consequential_none") & (f["sample"] == "all sessions")].iloc[0]
+        L.add(f"Sessions in which no consequential action is referred to ({matcher_label(key, m.primary)})", cons.estimate,
+              cons.ci_low, cons.ci_high, cons.n, src=r("followed"), field=f"{key}_consequential_none, all sessions",
+              note=(f"consequential actions: {', '.join(FINE[t].lower() for t in CONSEQUENTIAL)} and destructive commands"
+                    if key == m.primary else ""))
 
     c = json.loads(SRC["rq2"].read_text())["report_checks"]
     L.head("What reports mention")

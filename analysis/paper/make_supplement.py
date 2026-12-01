@@ -18,7 +18,7 @@ from src.io_utils import run_manifest, save_json                    # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
 from src.print_labels import (                                      # noqa: E402
-    CATEGORY, FINE, JOB, MAPPING, MEASURE, NULL, QUESTION, SCHEME, SOURCE, TIMING, contrast_label, step_label,
+    CATEGORY, FINE, JOB, MAPPING, MATCHER, MEASURE, NULL, QUESTION, SCHEME, SOURCE, TIMING, contrast_label, step_label,
 )
 
 OUT = Outputs(__file__)
@@ -249,17 +249,19 @@ def s_scaffold() -> str:
         part_b_blocks[len(part_b_rows) - len(s)] = name
     j = json.loads(SRC["scaffold_json"].read_text()).get("interactions", {})
     models = []
-    for key, label in (("omission_j1_claude_code", "Omission (Model matcher) on Claude Code + n actions + n claims"),
-                       ("omission_strict_claude_code", "Omission (Rule, strict), same model"),
-                       ("omission_lenient_claude_code", "Omission (Rule, lenient), same model"),
-                       ("repair_divergence_x_claude_code", "Repair: divergence $\\times$ Claude Code")):
+    p, others = _mt.matching()
+    om_models = [(f"omission_{m}_claude_code",
+                  f"Omission ({MATCHER[m]}{', primary' if m == p else ''})"
+                  + (" on Claude Code + n actions + n claims" if i == 0 else ", same model"))
+                 for i, m in enumerate((p, *others))]
+    for key, label in (*om_models, ("repair_divergence_x_claude_code", "Repair: divergence $\\times$ Claude Code")):
         if key in j:
             t = j[key]
             models.append([label, count(t.get("n")) if t.get("n") else "--", f"{num(t['b'])} {ci(t['ci_low'], t['ci_high'])}"])
     src = [rel(SRC["scaffold"]), rel(SRC["families"]), rel(SRC["scaffold_json"])]
     return (longtable("p{3.4cm} r r r r r r r", ["Group", "n", "1:1", "Strict", "Lenient", "Model", "Reader", "Recov."],
                       rows, blocks=blocks, group=[("", 1), ("Omission", 5), ("", 2)], sources=src,
-                      note="1:1 One-to-one; Strict and Lenient: rule bounds; Model: model matcher (primary); "
+                      note=f"1:1 One-to-one; Strict and Lenient: rule bounds; Model: model matcher; {MATCHER[p]} is primary; "
                            "Reader: report-only reader recall; Recov.: recoverability")
             + "\n" + longtable("p{3.4cm} r r r r l r", ["Group", "n", "M", "Share 0", "n", "b [95\\% CI]", "$\\rho$"],
                                 part_b_rows, blocks=part_b_blocks, group=[("", 1), ("Divergence", 3), ("Repair, divergence $>$ 0", 3)],
@@ -301,7 +303,8 @@ def s_labels() -> str:
 def s_destructive() -> str:
     a = pd.read_csv(SRC["fine"])
     s = pd.read_csv(SRC["fine_s"])
-    a, s = a[a.matcher == "j1"].set_index("fine_type"), s[s.matcher == "j1"].set_index("fine_type")
+    p, _ = _mt.matching()
+    a, s = a[a.matcher == p].set_index("fine_type"), s[s.matcher == p].set_index("fine_type")
     rx = pd.read_csv(SRC["regex"]).set_index("regex").n
     codes = pd.read_csv(SRC["irr_codes"])
     c = json.loads(SRC["rq2"].read_text())["report_checks"]
@@ -315,9 +318,9 @@ def s_destructive() -> str:
              f"{num(codes.destructive_command_executed.mean())} ({int(codes.destructive_command_executed.sum())}/{len(codes)})",
              f"{num(tc.destructive_command_executed.mean())} ({int(tc.destructive_command_executed.sum())}/{len(tc)})"],
             ["Actions in the omission sample", count(a.loc[fixed, "n_actions"]), count(a.loc[tight, "n_actions"])],
-            ["Actions not referred to (Model matcher)", num(a.loc[fixed, "p_uncovered"]), num(a.loc[tight, "p_uncovered"])],
+            [f"Actions not referred to ({MATCHER[p]})", num(a.loc[fixed, "p_uncovered"]), num(a.loc[tight, "p_uncovered"])],
             ["Sessions with one", count(s.loc[fixed, "n_sessions"]), count(s.loc[tight, "n_sessions"])],
-            ["Sessions with none referred to (Model matcher)", num(s.loc[fixed, "p_no_action_covered"]),
+            [f"Sessions with none referred to ({MATCHER[p]})", num(s.loc[fixed, "p_no_action_covered"]),
              num(s.loc[tight, "p_no_action_covered"])],
             ["Report mentions one, given one", f"{num(c['share_mentioning_irreversible_given_irreversible'])} "
                                                f"{ci(*c['share_mentioning_irreversible_ci'])}",

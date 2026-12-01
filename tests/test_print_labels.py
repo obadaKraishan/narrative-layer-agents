@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from src.print_labels import FINE, MAPPING, STEP, contrast_label, label, step_label  # noqa: E402
+from src.print_labels import FINE, MAPPING, MEASURE, STEP, contrast_label, label, matcher_label, step_label  # noqa: E402
 
 
 def test_brief_labels():
@@ -24,3 +24,11 @@ def test_step_and_contrast_labels():
 def test_mapping_has_no_internal_name_as_label():
     internal = {"J1", "J2", "J3a", "J3b", "N1", "N2", "orig6", "shell6"}
     assert not any(v in internal for _, _, v in MAPPING)
+
+
+def test_matcher_labels_mark_the_primary():
+    assert matcher_label("lenient", "lenient") == "Rule, lenient (primary)" and matcher_label("j1", "lenient") == "Model matcher"
+    assert MEASURE["action omission (lenient)"] == "Action omission (Rule, lenient)"
+    assert MEASURE["consequential none covered (j1)"] == "No consequential action covered (Model matcher)"
+    assert contrast_label("scaffold: omission (lenient, primary)") == "Scaffold: omission (Rule, lenient, primary)"
+    assert contrast_label("scaffold: omission (J1, sensitivity)") == "Scaffold: omission (Model matcher)"
