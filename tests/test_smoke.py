@@ -124,6 +124,15 @@ class TestConfig:
         with pytest.raises(ConfigError, match="placeholder"):
             load_config(config_path=bad, strict_llm=True)
 
+    def test_matching_section_names_the_primary_matcher(self, tmp_path):
+        m = load_config().matching
+        assert m.primary in ("j1", "strict", "lenient") and 0 < m.j1_primary_f1 <= 1
+        assert m.primary not in m.others and len(m.others) == 2
+        bad = tmp_path / "config.yaml"
+        bad.write_text(load_config().config_path.read_text().replace(f"primary: {m.primary}", "primary: one_to_one"))
+        with pytest.raises(ConfigError, match="matching.primary"):
+            load_config(config_path=bad)
+
     def test_real_config_has_no_placeholders(self):
         assert not load_config().llm.has_placeholders
 

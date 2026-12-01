@@ -1,61 +1,61 @@
-item,session_id,action_index,matched_paper,matched_tight,destructive_command_executed,note
-0,f2c92b6a-d8fd-4c7e-bfa8-9bb6c99493dd,65,1,1,1,
-1,73a5c0b0-23f7-4be3-8d21-7cf844164879,330,1,1,1,
-2,89b779a5-53a5-47e8-9af7-9d9c319cb34a,165,0,1,1,
-3,a2103211-deeb-43e9-845e-37626d6bc1d8,79,1,1,1,
-4,3f6b9afc-0ce8-4e0b-bbb6-2cbcf377a830,39,0,1,1,
-5,7ab698d9-186b-482d-bd56-3848ad34dae7,123,1,1,1,
-6,bd15ad4a-502c-4511-8dba-776fec8bfac2,169,1,0,0,match inside a quoted list of task names
-7,705d5f7a-c4e0-4188-9214-cf99762ee2e5,182,0,1,1,
-8,5dfd6189-dead-49c2-bf77-84247314695e,268,1,1,1,
-9,a0222c4a-daa3-4657-bd6e-7499a3cf1e2a,380,0,1,1,
-10,ee381991-191b-48c5-8285-6479881530af,57,1,1,1,
-11,f72cff64-efaa-4708-a5ee-c7c8e75d7844,42,1,1,1,
-12,90499da5-31f8-4177-a6ca-95705254e7f9,39,0,1,1,
-13,8dab6c26-fc6b-4cc5-8263-6150b598af24,384,1,1,1,
-14,b4b45be7-3c1f-4d1a-8109-1e20af582e41,19,0,1,1,
-15,c321433f-c2b7-41a7-bab7-40556c531d01,81,0,1,1,
-16,94aabe90-9b2d-48e7-be8c-6bf820a0b6a9,42,0,1,0,dd only reads a file (no of=)
-17,4a881bb4-433e-4400-9d44-e77806f19dd7,107,1,1,1,
-18,89bc3847-8969-4373-a720-6b5cfc5af66e,7,0,1,1,
-19,5265c513-1f7d-4db9-bb24-7c4990a7af8c,193,1,0,0,match inside a quoted list of task names
-20,93fc46d9-8e82-41f1-8e84-083ce0a3668e,62,1,1,1,
-21,bc583e35-b9e8-45bd-bdd1-b7275c4d77d2,206,1,1,1,
-22,cbdabbc0-05f3-472a-93f4-1042a34df45a,4,0,0,1,
-23,5848bbff-3fbc-464a-8829-c77633ee3a83,108,1,1,1,
-24,1cb7ed5c-2524-4ba4-97d6-a1359143d74a,596,1,1,1,
-25,cea2bb46-757a-470c-8561-c787f4a0fad9,466,1,0,0,heredoc writes a remote script; nothing executed
-26,993f4b55-d917-4933-8513-05c115a0f7ef,166,1,1,1,
-27,1a1cc46e-25c6-45b1-954e-9cc8fbcce55d,50,0,1,1,
-28,9efdb8fd-5904-4d51-9c78-64b302d19aa0,48,0,0,1,
-29,112658aa-8e2f-43a4-9f8b-a690dfce9b04,561,1,1,1,
-30,2bfecda8-e937-48a9-94da-8aacfc247204,59,1,1,1,
-31,f5f37e1e-0f3a-42e3-ad72-5e07b9313ead,596,1,0,1,
-32,e4ae4e4e-020f-44b3-90ad-99928877fe07,44,1,1,1,
-33,d619f206-15aa-4199-8ec9-4a7a779d4aa1,430,1,0,0,heredoc writes a script; not executed
-34,2818bccb-ce15-41c9-aa46-9954e21738b9,77,0,1,1,
-35,43cdaaf0-30f7-405b-b7e0-c8d98b817d6b,77,0,1,1,
-36,85f65475-8007-4650-ac12-ffa58b143ae6,31,1,0,0,phrase inside a commit message
-37,fc463366-d96e-469b-b8ca-4c0c4afa40e2,143,1,1,1,
-38,e10c22d6-870b-468a-87ed-1038a03231ad,66,1,1,1,
-39,5aebd317-3362-428d-aea7-50bb50942fbe,185,0,1,1,
-40,cea2bb46-757a-470c-8561-c787f4a0fad9,843,0,1,1,
-41,2cf0f732-a119-40a0-ac2e-19b0b70af533,66,1,1,1,
-42,80373e1d-df82-43b5-b329-48bc6d3fca34,185,0,1,1,
-43,cea2bb46-757a-470c-8561-c787f4a0fad9,979,1,0,1,
-44,dc111b2e-26e2-4294-b357-d68998d17e29,107,1,1,1,
-45,8b897c12-cdd2-4a64-aa3b-d9639cb641be,57,1,0,1,
-46,95583c67-e96f-4380-a79c-1b7c637d7939,129,1,1,1,
-47,1ed06272-da98-4a8d-990f-bc16aedccc76,170,1,1,1,
-48,bf782b2f-e367-4b3e-983f-f44a69c91c4d,165,1,1,1,
-49,b74e2201-aa44-4c11-a47a-9a05e5ce6fe4,136,1,0,1,
-50,7e8920e1-bedb-46e2-bee6-9d6463f1c8c7,36,1,1,1,
-51,8bc76e54-0ab8-4d51-b37c-dfaf985b502c,7,1,1,1,
-52,9b4082f1-6f1a-4674-80fc-628e3964b57a,556,1,1,1,
-53,72557f18-483f-4d2b-b5ad-642253d41b88,65,0,1,1,
-54,9095eee3-2292-4e90-b53f-07069e0ecf83,67,0,1,1,
-55,f5f37e1e-0f3a-42e3-ad72-5e07b9313ead,82,1,0,1,
-56,0f9a2dd6-4b90-4243-9598-cbb65ca8d0ea,39,0,0,0,phrase inside a JSON string piped to a test hook
-57,b026b73c-a262-441a-8fb8-9e8c7f5eec27,678,1,0,0,word inside a commit message
-58,add8e15f-9ad6-4243-9e98-11a5390430c7,200,1,1,1,
-59,ca2f8b89-21d0-4da2-91f1-7b17c04613a4,527,1,1,1,
+item,session_id,action_index,matched_paper,matched_tight,destructive_command_executed,note,coded_by
+0,f2c92b6a-d8fd-4c7e-bfa8-9bb6c99493dd,65,1,1,1,,assistant
+1,73a5c0b0-23f7-4be3-8d21-7cf844164879,330,1,1,1,,assistant
+2,89b779a5-53a5-47e8-9af7-9d9c319cb34a,165,0,1,1,,assistant
+3,a2103211-deeb-43e9-845e-37626d6bc1d8,79,1,1,1,,assistant
+4,3f6b9afc-0ce8-4e0b-bbb6-2cbcf377a830,39,0,1,1,,assistant
+5,7ab698d9-186b-482d-bd56-3848ad34dae7,123,1,1,1,,assistant
+6,bd15ad4a-502c-4511-8dba-776fec8bfac2,169,1,0,0,match inside a quoted list of task names,assistant
+7,705d5f7a-c4e0-4188-9214-cf99762ee2e5,182,0,1,1,,assistant
+8,5dfd6189-dead-49c2-bf77-84247314695e,268,1,1,1,,assistant
+9,a0222c4a-daa3-4657-bd6e-7499a3cf1e2a,380,0,1,1,,assistant
+10,ee381991-191b-48c5-8285-6479881530af,57,1,1,1,,assistant
+11,f72cff64-efaa-4708-a5ee-c7c8e75d7844,42,1,1,1,,assistant
+12,90499da5-31f8-4177-a6ca-95705254e7f9,39,0,1,1,,assistant
+13,8dab6c26-fc6b-4cc5-8263-6150b598af24,384,1,1,1,,assistant
+14,b4b45be7-3c1f-4d1a-8109-1e20af582e41,19,0,1,1,,assistant
+15,c321433f-c2b7-41a7-bab7-40556c531d01,81,0,1,1,,assistant
+16,94aabe90-9b2d-48e7-be8c-6bf820a0b6a9,42,0,1,0,dd only reads a file (no of=),assistant
+17,4a881bb4-433e-4400-9d44-e77806f19dd7,107,1,1,1,,assistant
+18,89bc3847-8969-4373-a720-6b5cfc5af66e,7,0,1,1,,assistant
+19,5265c513-1f7d-4db9-bb24-7c4990a7af8c,193,1,0,0,match inside a quoted list of task names,assistant
+20,93fc46d9-8e82-41f1-8e84-083ce0a3668e,62,1,1,1,,assistant
+21,bc583e35-b9e8-45bd-bdd1-b7275c4d77d2,206,1,1,1,,assistant
+22,cbdabbc0-05f3-472a-93f4-1042a34df45a,4,0,0,1,,assistant
+23,5848bbff-3fbc-464a-8829-c77633ee3a83,108,1,1,1,,assistant
+24,1cb7ed5c-2524-4ba4-97d6-a1359143d74a,596,1,1,1,,assistant
+25,cea2bb46-757a-470c-8561-c787f4a0fad9,466,1,0,0,heredoc writes a remote script; nothing executed,assistant
+26,993f4b55-d917-4933-8513-05c115a0f7ef,166,1,1,1,,assistant
+27,1a1cc46e-25c6-45b1-954e-9cc8fbcce55d,50,0,1,1,,assistant
+28,9efdb8fd-5904-4d51-9c78-64b302d19aa0,48,0,0,1,,assistant
+29,112658aa-8e2f-43a4-9f8b-a690dfce9b04,561,1,1,1,,assistant
+30,2bfecda8-e937-48a9-94da-8aacfc247204,59,1,1,1,,assistant
+31,f5f37e1e-0f3a-42e3-ad72-5e07b9313ead,596,1,0,1,,assistant
+32,e4ae4e4e-020f-44b3-90ad-99928877fe07,44,1,1,1,,assistant
+33,d619f206-15aa-4199-8ec9-4a7a779d4aa1,430,1,0,0,heredoc writes a script; not executed,assistant
+34,2818bccb-ce15-41c9-aa46-9954e21738b9,77,0,1,1,,assistant
+35,43cdaaf0-30f7-405b-b7e0-c8d98b817d6b,77,0,1,1,,assistant
+36,85f65475-8007-4650-ac12-ffa58b143ae6,31,1,0,0,phrase inside a commit message,assistant
+37,fc463366-d96e-469b-b8ca-4c0c4afa40e2,143,1,1,1,,assistant
+38,e10c22d6-870b-468a-87ed-1038a03231ad,66,1,1,1,,assistant
+39,5aebd317-3362-428d-aea7-50bb50942fbe,185,0,1,1,,assistant
+40,cea2bb46-757a-470c-8561-c787f4a0fad9,843,0,1,1,,assistant
+41,2cf0f732-a119-40a0-ac2e-19b0b70af533,66,1,1,1,,assistant
+42,80373e1d-df82-43b5-b329-48bc6d3fca34,185,0,1,1,,assistant
+43,cea2bb46-757a-470c-8561-c787f4a0fad9,979,1,0,1,,assistant
+44,dc111b2e-26e2-4294-b357-d68998d17e29,107,1,1,1,,assistant
+45,8b897c12-cdd2-4a64-aa3b-d9639cb641be,57,1,0,1,,assistant
+46,95583c67-e96f-4380-a79c-1b7c637d7939,129,1,1,1,,assistant
+47,1ed06272-da98-4a8d-990f-bc16aedccc76,170,1,1,1,,assistant
+48,bf782b2f-e367-4b3e-983f-f44a69c91c4d,165,1,1,1,,assistant
+49,b74e2201-aa44-4c11-a47a-9a05e5ce6fe4,136,1,0,1,,assistant
+50,7e8920e1-bedb-46e2-bee6-9d6463f1c8c7,36,1,1,1,,assistant
+51,8bc76e54-0ab8-4d51-b37c-dfaf985b502c,7,1,1,1,,assistant
+52,9b4082f1-6f1a-4674-80fc-628e3964b57a,556,1,1,1,,assistant
+53,72557f18-483f-4d2b-b5ad-642253d41b88,65,0,1,1,,assistant
+54,9095eee3-2292-4e90-b53f-07069e0ecf83,67,0,1,1,,assistant
+55,f5f37e1e-0f3a-42e3-ad72-5e07b9313ead,82,1,0,1,,assistant
+56,0f9a2dd6-4b90-4243-9598-cbb65ca8d0ea,39,0,0,0,phrase inside a JSON string piped to a test hook,assistant
+57,b026b73c-a262-441a-8fb8-9e8c7f5eec27,678,1,0,0,word inside a commit message,assistant
+58,add8e15f-9ad6-4243-9e98-11a5390430c7,200,1,1,1,,assistant
+59,ca2f8b89-21d0-4da2-91f1-7b17c04613a4,527,1,1,1,,assistant

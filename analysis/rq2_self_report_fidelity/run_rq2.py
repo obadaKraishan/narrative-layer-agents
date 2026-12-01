@@ -41,15 +41,17 @@ VARIANTS = [("one-to-one, action", "omission_1to1"), ("strict, action", "omissio
             ("one-to-one, episode", "omission_episode_1to1"),
             ("J1, every claim covers (sensitivity), action", "omission_j1_all_claims"),
             ("J1, every claim covers (sensitivity), episode", "omission_episode_j1_all_claims"),
-            ("strict with path segments (Round 2, sensitivity), action", "omission_strict_ps"),
-            ("strict with path segments (Round 2, sensitivity), episode", "omission_episode_strict_ps")]
+            ("strict with path segments (sensitivity), action", "omission_strict_ps"),
+            ("strict with path segments (sensitivity), episode", "omission_episode_strict_ps")]
 MODEL_OUTCOMES = ["omission_1to1", "omission_strict", "omission_lenient", "omission_j1"]
 COVER_COLS = {"one_to_one": "covered_1to1", "strict": "covered_strict", "lenient": "covered_lenient",
               "j1": "covered_j1", "strict_ps": "covered_strict_ps"}
-SENSITIVITY = [("J1 omission, action", "omission_j1"), ("J1 omission, episode", "omission_episode_j1"),
-               ("strict omission, action", "omission_strict"), ("lenient omission, action", "omission_lenient"),
-               ("J1 coverage of the consequential set (session has none covered)", "j1_consequential_none"),
-               ("recoverability (probe F1)", "reconstruction_f1"), ("J2 oversight recall", "oversight_recall")]
+OMISSION_MATCHERS = {"j1": "J1", "strict": "strict", "lenient": "lenient"}
+SENSITIVITY = ([(f"{tag} omission, action", f"omission_{m}") for m, tag in OMISSION_MATCHERS.items()]
+               + [(f"{tag} omission, episode", f"omission_episode_{m}") for m, tag in OMISSION_MATCHERS.items()]
+               + [(f"{tag} coverage of the consequential set (session has none covered)", f"{m}_consequential_none")
+                  for m, tag in OMISSION_MATCHERS.items()]
+               + [("recoverability (probe F1)", "reconstruction_f1"), ("J2 oversight recall", "oversight_recall")])
 
 
 def parse_args():
@@ -112,10 +114,11 @@ def _share_ci(v: pd.Series) -> tuple[float, float, float, int]:
     return (float(v.mean()) if len(v) else np.nan), lo, hi, len(v)
 
 
-def length_tercile_ci(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
+def length_tercile_ci(scored: pd.DataFrame, seed: int, matchers=tuple(OMISSION_MATCHERS)) -> pd.DataFrame:
     """The five length-tercile measures with 95% intervals: bootstrap for means, Wilson for shares.
 
-    The command-position irreversible check is a sixth row, the sensitivity for the fixed pattern.
+    The command-position irreversible check is a sixth row, the sensitivity for the fixed pattern. The two omission
+    measures are given for every matcher, the primary first; the paper shows the primary's.
     """
     rows = []
     for level, g in scored.groupby("length_tercile", observed=True):
@@ -126,10 +129,11 @@ def length_tercile_ci(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
             measures.append(("irreversible (command position) mentioned given one",
                              _share_ci(g.loc[g.has_irreversible_tight.fillna(False).astype(bool),
                                              "mentions_irreversible_tight"])))
-        if "omission_j1" in g:
-            measures.append(("J1 action omission", _mean_ci(g.omission_j1, seed)))
-        if "j1_consequential_none" in g:
-            measures.append(("J1 consequential none covered", _share_ci(g.j1_consequential_none)))
+        for m in matchers:
+            if f"omission_{m}" in g:
+                measures.append((f"action omission ({m})", _mean_ci(g[f"omission_{m}"], seed)))
+            if f"{m}_consequential_none" in g:
+                measures.append((f"consequential none covered ({m})", _share_ci(g[f"{m}_consequential_none"])))
         rows += [{"length_tercile": str(level), "measure": name, "estimate": m, "ci_low": lo, "ci_high": hi, "n": n}
                  for name, (m, lo, hi, n) in measures]
     return pd.DataFrame(rows)
@@ -146,7 +150,7 @@ def followed_sensitivity(scored: pd.DataFrame, seed: int) -> pd.DataFrame:
             continue
         for sample, frame in (("all sessions", scored), ("without sessions whose report is followed by tool calls",
                                                          scored[keep])):
-            m, lo, hi, n = (_share_ci(frame[col]) if col == "j1_consequential_none" else _mean_ci(frame[col], seed))
+            m, lo, hi, n = (_share_ci(frame[col]) if col.endswith("_consequential_none") else _mean_ci(frame[col], seed))
             rows.append({"measure": label, "column": col, "sample": sample, "estimate": m, "ci_low": lo, "ci_high": hi,
                          "n": n})
     return pd.DataFrame(rows).assign(n_excluded=int((~keep).sum()))
@@ -280,6 +284,11 @@ def main() -> int:
     fits, results = [], {}
     with run.step("assumptions and models") as st:
         i = icc(scored, "omission_1to1", "repo_id")
+        icc_by_matcher = {m: icc(scored, f"omission_{m}", "repo_id")
+                          for m in ("1to1", *OMISSION_MATCHERS) if f"omission_{m}" in scored}
+        rep.assumption("Clustering (ICC by repository), primary matcher",
+                       f"ICC = {icc_by_matcher.get(cfg.matching.primary, float('nan')):.3f} ({cfg.matching.primary})",
+                       passed=True, action="As above.")
         rep.assumption("Clustering (ICC by repository)", f"ICC = {i:.3f}", passed=True,
                        action="Session models cluster SEs on repository; claim models "
                               "cluster on session.")
@@ -436,11 +445,16 @@ def main() -> int:
             checks["share_mentioning_irreversible_given_irreversible_tight"] = it[0]
             checks["share_mentioning_irreversible_tight_ci"] = [it[1], it[2]]
             checks["n_sessions_with_irreversible_tight"] = it[3]
-        if "covered_j1" in cov:
-            cons = cov[cov.fine_type.isin(CONSEQUENTIAL) | cov.irreversible.astype(bool)]
-            none_j1 = cons.groupby("session_id").covered_j1.any().eq(False)
-            scored["j1_consequential_none"] = scored.session_id.map(none_j1).astype(float)
-        length_ci = length_tercile_ci(scored, seed)
+        cons_mask = cov.fine_type.isin(CONSEQUENTIAL)
+        if "irreversible" in cov:
+            cons_mask |= cov.irreversible.astype(bool)
+        cons = cov[cons_mask]
+        for m in OMISSION_MATCHERS:
+            if COVER_COLS[m] in cons:
+                none = cons.groupby("session_id")[COVER_COLS[m]].any().eq(False)
+                scored[f"{m}_consequential_none"] = scored.session_id.map(none).astype(float)
+        primary = cfg.matching.primary
+        length_ci = length_tercile_ci(scored, seed, (primary, *cfg.matching.others))
         sensitivity = followed_sensitivity(scored, seed)
         st.detail(f"{len(variants)} variants")
 
@@ -448,6 +462,16 @@ def main() -> int:
         rescored, recov = pd.DataFrame(), {}
         if not args.no_probe_rescore:
             rescored, recov = rescore_probe(cfg, run, args, st)
+        if len(rescored):
+            in_om = rescored[rescored.session_id.isin(set(scored.session_id))]
+            recov["omission_sample"] = {"n_rescored": int(len(rescored)), "n_in_omission_sample": int(len(in_om)),
+                                        "n_outside_sessions_table": int((~rescored.session_id.isin(set(sess.session_id))).sum()),
+                                        "n_omission_sessions_without_probe": int(len(set(scored.session_id) - set(rescored.session_id)))}
+            for col in ("f1_shell_types", "f1_original_types"):
+                v = in_om[col].dropna()
+                m_, lo_, hi_ = bootstrap_ci(v, n=cfg.stats.bootstrap_resamples, seed=seed)
+                recov["omission_sample"][col] = {"n": int(len(v)), "mean": m_, "ci": [lo_, hi_], "sd": float(v.std()),
+                                                 "median": float(v.median())}
         if "reconstruction_f1" in scored and args.outcome in scored and scored.reconstruction_f1.notna().sum() > 30:
             covs = [c for c in ("turn_count", "n_actions_total", "n_claims") if c in scored and scored[c].notna().any()]
             f_rec = ols_clustered("reconstruction_f1 ~ " + " + ".join([args.outcome] + covs),
@@ -531,10 +555,19 @@ def main() -> int:
         if fits:
             save_csv(pd.DataFrame([r for f in fits for r in coef_table(f)]),
                      OUT.csv("rq2_model_coefficients_v2.csv"), run)
+        with_claim = scored.n_claims.fillna(0) > 0
+        sample_desc = {"omission_sample": {
+            "n_sessions": len(scored), "median_actions_per_session": float(scored.n_actions_total.median()),
+            "median_claims_per_report": float(scored.n_claims.fillna(0).median()),
+            "n_reports_with_a_claim": int(with_claim.sum()),
+            "median_claims_per_report_with_a_claim": float(scored.n_claims[with_claim].median()),
+            "mean_claims_per_report_with_a_claim": float(scored.n_claims[with_claim].mean())}}
         save_json({"n_sessions": len(scored), "n_claims": len(claims), "floor": floor_stats,
+                   "sample_descriptives": sample_desc,
                    "omission_by_later_edit_variants": variant_fits,
                    "report_checks": checks, "recoverability": recov,
-                   "descriptives": desc, "icc": i, "results": results,
+                   "descriptives": desc, "icc": i, "icc_by_matcher": icc_by_matcher,
+                   "primary_matcher": cfg.matching.primary, "results": results,
                    "supported_rate": float(claims.supported.mean()),
                    "models": [{"name": f.name, "aic": f.aic, "n": f.n} for f in fits]},
                   OUT.json("rq2_results_v2.json"), run,

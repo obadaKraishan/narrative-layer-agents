@@ -3,7 +3,7 @@
 PYTHON ?= python
 SEED   ?= 20260910
 
-.PHONY: help install setup data process validate rq1 rq2 rq3 robustness jobs-dry-run coding-tools all test clean check
+.PHONY: help install setup data process score validate rq1 rq2 rq3 robustness paper jobs-dry-run coding-tools all test clean check
 
 help:
 	@echo "narrative-layer-agents"
@@ -17,9 +17,11 @@ help:
 	@echo "  make rq2        self-report fidelity"
 	@echo "  make rq3        narrative repair"
 	@echo "  make robustness nulls, category and timing variants, scaffold strata, waterfall"
-	@echo "  make jobs-dry-run  estimate the Round 2 model jobs; calls nothing"
+	@echo "  make jobs-dry-run  estimate the model jobs; calls nothing"
+	@echo "  make score      score the cached model-job outputs; calls nothing"
+	@echo "  make paper      tables, figures, supplement, numbers and the released results"
 	@echo "  make coding-tools  draw samples and write the HTML coding tools"
-	@echo "  make all        process -> validate -> rq1 rq2 rq3 robustness"
+	@echo "  make all        process -> score -> validate -> rq1 rq2 rq3 robustness -> paper"
 	@echo "  make test       run the test suite"
 	@echo "  make check      test + verify no data or secrets are staged"
 
@@ -50,6 +52,7 @@ rq1:
 
 rq2:
 	$(PYTHON) analysis/rq2_self_report_fidelity/run_rq2.py --seed $(SEED)
+	$(PYTHON) analysis/rq2_self_report_fidelity/abandoned_steps.py --seed $(SEED)
 
 rq3:
 	$(PYTHON) analysis/rq3_narrative_repair/run_rq3.py --seed $(SEED)
@@ -60,6 +63,17 @@ robustness:
 	$(PYTHON) analysis/robustness/03_scaffold_and_equivalence.py --seed $(SEED)
 	$(PYTHON) analysis/robustness/04_waterfall.py --seed $(SEED)
 
+score:
+	$(PYTHON) analysis/model_jobs/score_jobs.py --seed $(SEED)
+	$(PYTHON) analysis/model_jobs/score_jobs.py --test-audit
+
+paper:
+	$(PYTHON) analysis/paper/make_tables.py
+	$(PYTHON) analysis/paper/make_figures.py
+	$(PYTHON) analysis/paper/make_supplement.py
+	$(PYTHON) analysis/paper/make_numbers.py
+	$(PYTHON) analysis/paper/make_results.py
+
 jobs-dry-run:
 	$(PYTHON) analysis/model_jobs/run_jobs.py --job J1 --dry-run
 	$(PYTHON) analysis/model_jobs/run_jobs.py --job J2 --dry-run
@@ -68,7 +82,7 @@ jobs-dry-run:
 coding-tools:
 	$(PYTHON) validation/02_build_coding_tools.py
 
-all: process validate rq1 rq2 rq3 robustness
+all: process score validate rq1 rq2 rq3 robustness paper
 
 test:
 	$(PYTHON) -m pytest tests/ -q

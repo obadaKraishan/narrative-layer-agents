@@ -300,7 +300,8 @@ AUDIT_CODES = REPO_ROOT / "validation" / "test_audit_codes.csv"
 def test_audit(cfg, run, seed: int, n: int = 40) -> int:
     """Section 2h: reports that say tests ran in sessions whose log has no exec.test action.
 
-    The sample is drawn under the Round 2 typing, as it was for the audit, so the draw reproduces the coded items.
+    The sample is drawn under the typing before the audit, as it was for the audit, so the draw reproduces the
+    coded items.
     The check after the extension retypes the same sessions with the audit's patterns.
     """
     from src.io_utils import redact_paths
@@ -328,7 +329,7 @@ def test_audit(cfg, run, seed: int, n: int = 40) -> int:
     items = pd.DataFrame({"item": range(1, len(draw) + 1), "session_id": draw})
     save_csv(items, OUT.csv("test_audit_sample.csv"), run)
     save_csv(listing, OUT.csv("test_audit_commands.csv"), run)
-    res = {"typing": "Round 2 (before the audit)", "j2_reports": int(len(j2)), "j2_says_tests_ran": int(yes.sum()),
+    res = {"typing": "before the audit", "j2_reports": int(len(j2)), "j2_says_tests_ran": int(yes.sum()),
            "no_exec_test_in_log": int(len(cell)), "share_of_yes": float(len(cell) / max(yes.sum(), 1)),
            "share_of_reports": float(len(cell) / max(len(j2), 1)), "drawn": len(draw),
            "after_extension": {"no_exec_test_in_log": int(len(cell_now)),
@@ -341,6 +342,7 @@ def test_audit(cfg, run, seed: int, n: int = 40) -> int:
         missed = codes["class"].eq("missed test command")
         codes["exec_test_now"] = codes.session_id.isin(tested_now)
         res["coded"] = int(len(codes))
+        res["coded_by"] = "assistant-coded, not human validation"
         res["missed_test_commands"] = int(missed.sum())
         res["no_test_run_in_log"] = int((~missed).sum())
         res["extend_patterns"] = bool(missed.sum() > 4)

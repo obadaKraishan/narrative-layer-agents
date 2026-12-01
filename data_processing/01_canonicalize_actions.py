@@ -54,7 +54,7 @@ def canonicalize(df: pd.DataFrame) -> pd.DataFrame:
             "file_path", "category", "bash_category", "agent", "model", "repo_id", "tool_call_id", "episode_id"]
     actions = tools[[c for c in cols if c in tools.columns]].reset_index(drop=True)
     actions = annotate_actions(actions)
-    # The labels the Round 2 model jobs were sent with, before the test-run audit added exec.test patterns.
+    # The labels the cached model jobs were sent with, before the audit's parser.
     actions["fine_type_round2"] = annotate_actions(actions, round2=True).fine_type.to_numpy()
     actions["episode_secondary"] = secondary_episodes(actions)
     return actions.reset_index(drop=True)
@@ -128,7 +128,7 @@ def main() -> int:
                    .groupby(["fine_type_round2", "fine_type"]).agg(n_actions=("action_index", "size"),
                                                                  n_sessions=("session_id", "nunique"))
                    .reset_index())
-        st.detail(f"the test-run audit retypes {fmt_int(int(retyped.n_actions.sum()))} actions in "
+        st.detail(f"the audit's parser retypes {fmt_int(int(retyped.n_actions.sum()))} actions in "
                   f"{fmt_int(actions.session_id[actions.fine_type != actions.fine_type_round2].nunique())} sessions")
         turn_counts = df.turn_type.value_counts().rename_axis("turn_type").reset_index(name="n")
         regex = regex_table(actions)
@@ -156,7 +156,7 @@ def main() -> int:
         if len(cross):
             save_csv(cross, OUT.csv("fine_vs_bash_category.csv"), run)
         save_csv(coarse_change, OUT.csv("original_vs_shell_coarse.csv"), run)
-        save_csv(retyped, OUT.csv("test_audit_retyping.csv"), run)
+        save_csv(retyped, OUT.csv("parser_retyping.csv"), run)
         save_csv(turn_counts, OUT.csv("turn_type_counts.csv"), run)
         save_csv(pd.DataFrame(regex), OUT.csv("irreversible_regex_counts.csv"), run)
         save_csv(pd.DataFrame(mapping_table()), OUT.csv("action_mapping_table.csv"), run)

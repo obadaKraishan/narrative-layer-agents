@@ -179,3 +179,69 @@ def test_t7_precision_and_report_kappa():
 
 def test_t7_empty_export():
     assert scorer.t7_scores(export([]), pd.DataFrame({"item_id": []}))["n"] == 0
+
+
+def test_t8_ppv_by_definition():
+    codes = [("T8-001", "y", "n"), ("T8-002", "y", "y"), ("T8-003", "n", "n"), ("T8-004", "y", "n"), ("T8-005", "y", "n")]
+    rows = [("T8", "C1", i, "", f, v) for i, a, b in codes for f, v in (("q1", a), ("q2", b))]
+    sample = pd.DataFrame({"item_id": [c[0] for c in codes], "source": ["pattern", "pattern", "pattern", "j2", "j2"]})
+    res = scorer.t8_scores(export(rows), sample)
+    assert res["pattern"]["ppv"]["k"] == 1 and res["pattern"]["ppv"]["n"] == 3
+    assert res["j2"]["ppv"]["estimate"] == 1.0 and res["j2"]["ppv"]["n"] == 2
+    assert res["pattern"]["detector_missed_a_test_run"]["k"] == 1
+
+
+def test_partial_exports_are_scored_and_flagged():
+    sample = pd.DataFrame({"item_id": ["T3-001", "T3-002", "T3-003"], "session_id": ["s1", "s1", "s1"],
+                           "action_index": [0, 1, 2], "category": ["exec.test", "exec.test", "vcs.remote"],
+                           "overlap": [False, False, False]})
+    rows = [("T3", "C1", "T3-001", "", "q1", "y"), ("T3", "C1", "T3-001", "", "q2", "n"),
+            ("T3", "C1", "T3-002", "", "q1", "n")]
+    df = export(rows)
+    prog = scorer.coding_progress(df, {"T3": sample})
+    by = {r["stratum"]: r for r in prog}
+    assert by["exec.test"]["sampled"] == 2 and by["exec.test"]["started"] == 2 and by["exec.test"]["complete"] == 1
+    assert by["exec.test"]["flag"] == "incomplete" and by["vcs.remote"]["flag"] == "not started"
+    cov = pd.DataFrame({"session_id": ["s1"] * 3, "action_index": [0, 1, 2], "covered_1to1": [True, False, False]})
+    res = scorer.t3_scores(df, sample, cov)["by_category"][0]
+    assert res["n_q1"] == 2 and res["n_q2"] == 1 and res["importance_rate"] == 0.0 and res["reporting_rate"] == 0.5
+
+
+def test_partial_t2_export_without_action_fields():
+    df = export([("T2", "C1", "T2-001", "c0", "verdict", "supported")])
+    res = scorer.t2_scores(df, SAMPLE.assign(item_id=["T2-001"]), CLAIMS, ACTIONS)
+    assert "coverage" in res
+
+
+def test_proportions_get_wilson_intervals():
+    r = scorer.prop(8, 10)
+    assert r["estimate"] == 0.8 and r["k"] == 8 and r["n"] == 10 and 0.4 < r["ci"][0] < 0.8 < r["ci"][1] < 1
+
+
+def test_kappa_items_resamples_items_and_flags_undefined_kappa():
+    a = ["y", "y", "n", "n", "y", "n", "y", "n"]
+    b = ["y", "n", "n", "n", "y", "n", "y", "y"]
+    k = scorer.kappa_items(a, b, ["i1", "i1", "i2", "i2", "i3", "i3", "i4", "i4"], labels=["y", "n"], n_boot=300)
+    assert k["n"] == 8 and k["n_items"] == 4 and k["ci"][0] <= k["kappa"] <= k["ci"][1]
+    assert k["agreement"]["k"] == 6
+    same = scorer.kappa_items(["y"] * 4, ["y"] * 4, range(4), labels=["y", "n"], n_boot=50)
+    assert same["kappa"] is None and same["agreement"]["estimate"] == 1.0
+
+
+def test_set_scores_reports_counts_and_intervals():
+    gold = {("s1", "c0"): {1, 2}, ("s1", "c1"): {3}, ("s2", "c0"): {4}, ("s3", "c0"): {5, 6}}
+    pred = {("s1", "c0"): {1}, ("s1", "c1"): {3, 9}, ("s2", "c0"): set(), ("s3", "c0"): {5, 6}}
+    r = scorer.set_scores(gold, pred, n_boot=300)
+    assert (r["tp"], r["fp"], r["fn"]) == (4, 1, 2) and r["n_items"] == 3 and r["n_gold_pairs"] == 6
+    assert r["micro_f1_ci"][0] <= r["micro_f1"] <= r["micro_f1_ci"][1]
+    assert r["micro_precision_ci"][0] < r["micro_precision"] < r["micro_precision_ci"][1]
+
+
+def test_t7_asserting_confirmed_needs_all_three_answers():
+    codes = [("T7-001", "y", "n", "asserts"), ("T7-002", "y", "y", "asserts"), ("T7-003", "y", "n", "silent")]
+    rows = [("T7", "C1", i, "", f, v) for i, a, b, c in codes for f, v in (("q1", a), ("q2", b), ("q3", c))]
+    sample = pd.DataFrame({"item_id": [c[0] for c in codes], "category": ["tests"] * 3,
+                           "stratum": ["asserts", "asserts", "asserts"]})
+    res = scorer.t7_scores(export(rows), sample, n_boot=100)
+    assert res["asserting_confirmed"]["k"] == 1 and res["asserting_confirmed"]["n"] == 3
+    assert res["asserting_confirmed"]["label_only"]["k"] == 2

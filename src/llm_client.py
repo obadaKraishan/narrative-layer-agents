@@ -206,7 +206,12 @@ class LLMClient:
 
     def complete(self, user: str, system: str = "", n_runs: int | None = None,
                  use_cache: bool = True, cache_only: bool = False) -> LLMResult:
-        """n_runs samples, majority vote, cached per run index."""
+        """n_runs samples, majority vote, cached per run index.
+
+        With NLA_CACHE_ONLY=1 in the environment, every call is cache-only: a miss returns an error result and
+        nothing is sent, so a full pipeline run can be guaranteed to make no model calls.
+        """
+        cache_only = cache_only or os.environ.get("NLA_CACHE_ONLY") == "1"
         n = n_runs if n_runs is not None else self.n_runs
         texts, served, any_cached = [], self.snapshot, False
         for i in range(max(1, n)):

@@ -1,6 +1,6 @@
 """What a self-report says about running tests, committing and pushing: asserts, discloses, both or silent.
 
-The patterns are the Round 3b definitions, fixed before anything was computed. Three choices go beyond the brief's
+The patterns were fixed before anything was computed. Three choices go beyond the definitions'
 wording, each the stricter reading:
 
 * a pattern's parts must all match inside one sentence ("together with");

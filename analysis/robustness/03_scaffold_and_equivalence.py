@@ -25,6 +25,8 @@ OUT = Outputs(__file__)
 MIN_N = 100
 CLAUDE_CODE = "Claude Code"
 OUTCOME = "later_human_edit"
+TAG = {"j1": "J1", "strict": "strict", "lenient": "lenient"}
+PANEL = {"j1": "Omission, model matcher", "strict": "Omission, strict bound", "lenient": "Omission, lenient bound"}
 
 
 def parse_args():
@@ -106,6 +108,7 @@ def main() -> int:
         families = pd.DataFrame(fam_rows)
         st.detail(f"{len(scaffold)} scaffolds, {len(families)} model families")
 
+    primary, order = cfg.matching.primary, (cfg.matching.primary, *cfg.matching.others)
     with run.step("interaction models") as st:
         inter, fits = {}, []
         r = d.dropna(subset=["repair", "divergence", "repo_id"])
@@ -114,8 +117,8 @@ def main() -> int:
             f = ols_clustered("repair ~ divergence * is_claude_code", pos, "repo_id", "repair x scaffold")
             fits.append(f)
             inter["repair_divergence_x_claude_code"] = f.term("divergence:is_claude_code")
-        for y, key in (("omission_j1", "omission_j1_claude_code"), ("omission_strict", "omission_strict_claude_code"),
-                       ("omission_lenient", "omission_lenient_claude_code")):
+        for m in order:
+            y, key = f"omission_{m}", f"omission_{m}_claude_code"
             if y not in d:
                 continue
             o = d.dropna(subset=[y, "repo_id", "n_actions", "n_claims"])
@@ -123,7 +126,7 @@ def main() -> int:
                 f = ols_clustered(f"{y} ~ is_claude_code + n_actions + n_claims", o, "repo_id", f"{y} ~ scaffold")
                 fits.append(f)
                 inter[key] = {**f.term("is_claude_code"), "n": f.n,
-                              "role": "primary" if y == "omission_j1" else "sensitivity"}
+                              "role": "primary" if m == primary else "sensitivity"}
         st.detail(f"{len(fits)} models")
 
     plan_sources = {}
@@ -161,9 +164,9 @@ def main() -> int:
                 tests.append({"contrast": "recoverability ~ divergence", "family": "correlation", "n": len(c),
                               **equivalence(float(np.arctanh(rv)), float(1 / np.sqrt(len(c) - 3)),
                                             float(np.arctanh(0.10)), "fisher")})
-        for y, label in (("omission_j1", "scaffold: omission (J1, primary)"),
-                         ("omission_strict", "scaffold: omission (strict, sensitivity)"),
-                         ("omission_lenient", "scaffold: omission (lenient, sensitivity)"),
+        scaffold_rows = [(f"omission_{m}", f"scaffold: omission ({TAG[m]}, {'primary' if m == primary else 'sensitivity'})")
+                         for m in order]
+        for y, label in (*scaffold_rows,
                          ("reconstruction_f1", "scaffold: recoverability"),
                          ("divergence", "scaffold: divergence"), ("repair", "scaffold: repair")):
             if y in d and d[y].notna().sum() > 30 and d.is_claude_code.nunique() > 1:
@@ -172,7 +175,7 @@ def main() -> int:
 
     with run.step("writing outputs") as st:
         style(cfg)
-        fig, data, facts = scaffold_panels(scaffold, [("omission_j1", "Omission, model matcher (J1)"),
+        fig, data, facts = scaffold_panels(scaffold, [(f"omission_{primary}", f"{PANEL[primary]} (primary)"),
                                                       ("recoverability", "Recoverability F1"),
                                                       ("divergence", "Divergence, time-aligned"),
                                                       ("repair_slope", "Repair slope, divergence above zero")], cfg)
@@ -181,7 +184,8 @@ def main() -> int:
         save_csv(families, OUT.csv("model_family_strata.csv"), run)
         save_csv(pd.DataFrame(tests), OUT.csv("equivalence_tests.csv"), run)
         save_json({"scaffolds": scaffold.to_dict("records"), "families": families.to_dict("records"),
-                   "interactions": inter, "structured_plans_by_scaffold": plan_sources, "equivalence": tests},
+                   "interactions": inter, "structured_plans_by_scaffold": plan_sources, "equivalence": tests,
+                   "primary_matcher": primary},
                   OUT.json("scaffold_and_equivalence.json"), run, manifest=run_manifest(run, cfg, inputs=[sp]))
         L = ["=" * 78, "  SCAFFOLD STRATA AND EQUIVALENCE TESTS", "=" * 78, ""]
         L += [f"  {t['contrast']:<44} n={t['n']:>6,} est={t['estimate']:+.3f} "

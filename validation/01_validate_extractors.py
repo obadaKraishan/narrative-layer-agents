@@ -245,7 +245,7 @@ def _september_mix(report: str) -> dict:
 
 
 def september(cfg, run) -> int:
-    """Section 1c of Round 3: the September adjudication sheet against the rerun and the population."""
+    """The September adjudication sheet against the rerun and the population."""
     sept = DATA_DIR / "september"
     sheet_p, report_p = sept / "adjudication_coding_sheet.csv", sept / "alignment_report.txt"
     for p in (sheet_p, report_p, DATA_PROCESSED / "claim_alignments.parquet"):

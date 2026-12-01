@@ -21,6 +21,7 @@ from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json          # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import Outputs, REPO_ROOT, rel                       # noqa: E402
+from src.print_labels import CATEGORY, FINE, MATCHER, MEASURE, NULL, matcher_label, step_label  # noqa: E402
 from src.stats_utils import wilson_ci                               # noqa: E402
 
 OUT = Outputs(__file__)
@@ -33,7 +34,9 @@ STEPS = ["0 ", "1 ", "2a ", "2b ", "3 ", "4 ", "7 ", "8 "]
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", default=None, help="folder for the figures (default: this script's outputs/figures)")
+    ap.add_argument("--out", default=None, help="folder for the paper's figures (default: this script's outputs/figures)")
+    ap.add_argument("--supplement-out", default=None,
+                    help="folder for the supplement's figures (default: a supplement folder beside --out)")
     return ap.parse_args()
 
 
@@ -68,8 +71,9 @@ def write(fig, name: str, out: pathlib.Path, data: pd.DataFrame, facts: dict, ru
 def fig_omission(out, run) -> None:
     v = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_omission_variants.csv").set_index("column")
     s = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_session_level_type_omission.csv")
-    s = s[s.matcher == "j1"].set_index("fine_type")
-    matchers = [("One-to-one", "1to1"), ("Strict", "strict"), ("Lenient", "lenient"), ("Model (J1)", "j1")]
+    pm = load_config().matching.primary
+    s = s[s.matcher == pm].set_index("fine_type")
+    matchers = [(matcher_label(k, pm), k) for k in ("1to1", "strict", "lenient", "j1")]
     rows = []
     for label, key in matchers:
         for level, col in (("action", f"omission_{key}"), ("episode", f"omission_episode_{key}")):
@@ -81,7 +85,7 @@ def fig_omission(out, run) -> None:
             continue
         n, p = int(s.loc[t, "n_sessions"]), float(s.loc[t, "p_no_action_covered"])
         lo, hi = wilson_ci(int(round(p * n)), n)
-        rows.append({"panel": "b", "label": "consequential set" if t == "consequential" else t, "level": "session",
+        rows.append({"panel": "b", "label": FINE[t], "internal": t, "level": "session",
                      "estimate": p, "ci_low": lo, "ci_high": hi, "n": n})
     d = pd.DataFrame(rows)
     fig, (a, b) = plt.subplots(1, 2, figsize=(WIDTH, 3.2), gridspec_kw={"width_ratios": [1, 1.1]})
@@ -105,59 +109,72 @@ def fig_omission(out, run) -> None:
     b.set_yticks(yb, [f"{r.label} (n={r.n:,})" for r in db.itertuples()])
     b.invert_yaxis()
     b.set_xlim(0, 1)
-    b.set_xlabel("Sessions with none of these actions\nreferred to (model matcher)")
+    b.set_xlabel(f"Sessions with none of these actions\nreferred to ({MATCHER[pm][0].lower() + MATCHER[pm][1:]})")
     panel(b, "b")
-    j1a, j1e = v.loc["omission_j1", "mean"], v.loc["omission_episode_j1", "mean"]
+    pa, pe = v.loc[f"omission_{pm}", "mean"], v.loc[f"omission_episode_{pm}", "mean"]
     act = da[da.level == "action"].estimate
-    types = db[~db.label.isin(["consequential set", "irreversible"])]
+    types = db[~db.internal.isin(["consequential", "irreversible"])]
     codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
-    facts = {"figure": "fig_omission",
-             "irreversible_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
-                                                "n_matches": int(len(codes)),
-                                                "source": "validation/irreversible_precision_codes.csv"},
+    facts = {"figure": "fig_omission", "placement": "paper",
+             "destructive_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
+                                               "n_matches": int(len(codes)), "coded_by": "assistant-coded",
+                                               "source": "validation/irreversible_precision_codes.csv"},
              "panels": {
-        "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc["omission_j1", "n"]),
+        "a": {"x": "omission, 0.4 to 1.0", "y": "matcher", "n_sessions": int(v.loc[f"omission_{pm}", "n"]),
               "values": da[["label", "level", "estimate", "ci_low", "ci_high"]].to_dict("records")},
-        "b": {"x": "share of sessions with none covered, 0 to 1", "y": "fine type",
+        "b": {"x": "share of sessions with none covered, 0 to 1", "y": "action type", "matcher": MATCHER[pm],
               "values": db[["label", "estimate", "ci_low", "ci_high", "n"]].to_dict("records")}},
         "pattern": (f"Action-level omission ranges from {act.min():.3f} to {act.max():.3f} across matchers"
-                    f"{', so every matcher leaves most actions unreferenced' if act.min() > 0.5 else ''}; under J1 it is "
-                    f"{j1e:.3f} at episode level against {j1a:.3f} at action level. Among fine types, sessions most often "
+                    f"{', so every matcher leaves most actions unreferenced' if act.min() > 0.5 else ''}; under the primary "
+                    f"matcher ({MATCHER[pm]}) it is {pe:.3f} at episode level against {pa:.3f} at action level. Among action "
+                    f"types, sessions most often "
                     f"have some {types.loc[types.estimate.idxmin(), 'label']} action covered "
                     f"({types.estimate.min():.3f} none covered) and least often some "
                     f"{types.loc[types.estimate.idxmax(), 'label']} action ({types.estimate.max():.3f}); for the "
-                    f"consequential set the share with none covered is {db.set_index('label').loc['consequential set', 'estimate']:.3f}.")}
+                    f"set of any consequential action the share with none covered is "
+                    f"{db.set_index('internal').loc['consequential', 'estimate']:.3f}.")}
     write(fig, "fig_omission", out, d, facts, run)
 
 
 def fig_length(out, run) -> None:
+    """Supplement: (a) the three mention measures, (b) the two omission measures, by session-length tercile."""
     d = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/rq2_length_tercile_ci.csv")
-    order = ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one",
-             "J1 action omission", "J1 consequential none covered"]
-    d = d[d.measure.isin(order)]
-    styles = dict(zip(order, [("o", "-", "black"), ("s", "--", "black"), ("^", ":", "black"), ("D", "-", "0.5"),
-                              ("v", "--", "0.5")]))
+    pm = load_config().matching.primary
+    om, cons = f"action omission ({pm})", f"consequential none covered ({pm})"
+    panels = {"a": ["file-mention recall", "testing mentioned given a test run", "irreversible mentioned given one"],
+              "b": [om, cons]}
+    order = panels["a"] + panels["b"]
+    d = d[d.measure.isin(order)].assign(label=lambda x: x.measure.map(MEASURE))
+    styles = {"file-mention recall": ("o", "-", "black"), "testing mentioned given a test run": ("s", "--", "black"),
+              "irreversible mentioned given one": ("^", ":", "black"), om: ("D", "-", "black"),
+              cons: ("v", "--", "0.45")}
     terc = ["short", "medium", "long"]
-    fig, ax = plt.subplots(figsize=(WIDTH, 3.3))
-    for j, m in enumerate(order):
-        g = d[d.measure == m].set_index("length_tercile").reindex(terc)
-        x = np.arange(3) + (j - 2) * 0.05
-        mk, ls, col = styles[m]
-        ax.errorbar(x, g.estimate, yerr=[g.estimate - g.ci_low, g.ci_high - g.estimate], marker=mk, ls=ls, color=col,
-                    mfc="white" if col != "black" else col, ms=4.5, lw=1.0, elinewidth=0.8, capsize=0, label=m)
-    ax.set_xticks(range(3), ["Short sessions", "Medium", "Long sessions"])
-    ax.set_ylim(0, 1)
-    ax.set_ylabel("Share")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=3, frameon=False)
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 3.4), sharey=True)
+    for ax, (letter, measures) in zip(axes, panels.items()):
+        for j, m in enumerate(measures):
+            g = d[d.measure == m].set_index("length_tercile").reindex(terc)
+            x = np.arange(3) + (j - (len(measures) - 1) / 2) * 0.06
+            mk, ls, col = styles[m]
+            ax.errorbar(x, g.estimate, yerr=[g.estimate - g.ci_low, g.ci_high - g.estimate], marker=mk, ls=ls, color=col,
+                        mfc="white" if col != "black" else col, ms=4.5, lw=1.0, elinewidth=0.8, capsize=0,
+                        label=MEASURE[m])
+        ax.set_xticks(range(3), ["Short", "Medium", "Long"])
+        ax.set_xlabel("Session length (tercile)")
+        ax.set_ylim(0, 1)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, frameon=False)
+        panel(ax, letter)
+    axes[0].set_ylabel("Share")
     pivot = d.pivot(index="measure", columns="length_tercile", values="estimate").reindex(order)[terc]
     codes = pd.read_csv(REPO_ROOT / "validation/irreversible_precision_codes.csv")
-    facts = {"figure": "fig_length", "x": "session-length tercile (short, medium, long)", "y": "share, 0 to 1",
-             "irreversible_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
-                                                "n_matches": int(len(codes))},
+    facts = {"figure": "fig_length", "placement": "supplement",
+             "panels": {"a": "the three mention measures", "b": f"the two omission measures ({MATCHER[pm]}, primary)"},
+             "x": "session-length tercile (short, medium, long)", "y": "share, 0 to 1",
+             "destructive_pattern_precision": {"precision": float(codes.destructive_command_executed.mean()),
+                                               "n_matches": int(len(codes)), "coded_by": "assistant-coded"},
              "values": d.to_dict("records"),
              "pattern": "From short to long sessions: " + "; ".join(
-                 f"{m} {moved(pivot.loc[m, 'short'], pivot.loc[m, 'long'])} from {pivot.loc[m, 'short']:.3f} to "
-                 f"{pivot.loc[m, 'long']:.3f}" for m in order if m in pivot.index) + "."}
+                 f"{MEASURE[m].lower()} {moved(pivot.loc[m, 'short'], pivot.loc[m, 'long'])} from "
+                 f"{pivot.loc[m, 'short']:.3f} to {pivot.loc[m, 'long']:.3f}" for m in order if m in pivot.index) + "."}
     write(fig, "fig_length", out, d, facts, run)
 
 
@@ -177,7 +194,7 @@ def fig_divergence(out, run) -> None:
     ax.set_ylabel("Sessions")
     data = pd.DataFrame({"bin_low": [0.0] + list(edges[:-1]), "bin_high": [0.0] + list(edges[1:]),
                          "kind": ["exactly zero"] + ["above zero"] * len(counts), "sessions": [zero] + list(counts)})
-    facts = {"figure": "fig_divergence", "n": int(len(v)), "n_at_zero": zero, "share_at_zero": zero / len(v),
+    facts = {"figure": "fig_divergence", "placement": "supplement", "n": int(len(v)), "n_at_zero": zero, "share_at_zero": zero / len(v),
              "mean": float(v.mean()), "median": float(v.median()), "x": "divergence, 0 to 1", "y": "sessions",
              "bin_width": 0.05, "bin_counts": data.to_dict("records"),
              "pattern": (f"{zero / len(v):.3f} of {len(v):,} sessions sit at exactly zero; the rest spread across the range "
@@ -196,7 +213,7 @@ def fig_repair_slopes(out, run) -> None:
     for ax, key, col, lab, letter in ((axes[0], "pos", "b_div_pos", "Slope, divergence above zero", "a"),
                                       (axes[1], "all", "b_all", "Slope, all sessions", "b")):
         lo, hi = float(band[key].b_null_p025), float(band[key].b_null_p975)
-        ax.axvspan(lo, hi, color="0.85", lw=0, label="N2 null, 2.5 to 97.5 percentile (final specification)")
+        ax.axvspan(lo, hi, color="0.85", lw=0, label=f"{NULL['N2']} null, 2.5 to 97.5 percentile (final specification)")
         ax.axvline(0, color="black", lw=0.7)
         y = np.arange(len(w))
         b, l, h = w[col], w[f"{col}_ci_low"], w[f"{col}_ci_high"]
@@ -204,10 +221,10 @@ def fig_repair_slopes(out, run) -> None:
                     elinewidth=0.9, capsize=0)
         ax.set_xlabel(lab)
         panel(ax, letter)
-        rows += [{"panel": letter, "step": r.step, "slope": getattr(r, col), "ci_low": getattr(r, f"{col}_ci_low"),
+        rows += [{"panel": letter, "step": step_label(r.step), "slope": getattr(r, col), "ci_low": getattr(r, f"{col}_ci_low"),
                   "ci_high": getattr(r, f"{col}_ci_high"), "n": int(r.n_div_pos if key == "pos" else r.n_repair),
                   "null_band_low": lo, "null_band_high": hi} for r in w.itertuples()]
-    axes[0].set_yticks(range(len(w)), [s.split(" ", 1)[0] + "  " + s.split(" ", 1)[1] for s in w.step])
+    axes[0].set_yticks(range(len(w)), [step_label(s) for s in w.step])
     axes[0].invert_yaxis()
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", frameon=False)
     d = pd.DataFrame(rows)
@@ -217,12 +234,12 @@ def fig_repair_slopes(out, run) -> None:
     k = int(steps.abs().idxmax())
     lo, hi = float(band["pos"].b_null_p025), float(band["pos"].b_null_p975)
     where = "lies below" if last.ci_high < lo else "lies above" if last.ci_low > hi else "overlaps"
-    facts = {"figure": "fig_repair_slopes", "y": "waterfall step", "x": "OLS slope of repair on divergence with clustered 95% CI",
+    facts = {"figure": "fig_repair_slopes", "placement": "paper", "y": "waterfall step", "x": "OLS slope of repair on divergence with clustered 95% CI",
              "values": d.to_dict("records"),
              "pattern": (f"Above zero divergence the slope {moved(first.slope, last.slope)} from {first.slope:.3f} under the "
                          f"paper's definitions to {last.slope:.3f} [{last.ci_low:.3f}, {last.ci_high:.3f}] under the final "
                          f"specification; the largest single change ({steps.iloc[k]:+.3f}) is at step {a_.step[k]}. The final "
-                         f"estimate's CI {where} the N2 null band [{lo:.3f}, {hi:.3f}].")}
+                         f"estimate's CI {where} the {NULL['N2'].lower()} null band [{lo:.3f}, {hi:.3f}].")}
     write(fig, "fig_repair_slopes", out, d, facts, run)
 
 
@@ -230,7 +247,7 @@ def fig_steps(out, run) -> None:
     t = pd.read_csv(A / "rq2_self_report_fidelity/outputs/csv/abandoned_steps_table.csv")
     cells = [("planned and executed", "Planned, executed"), ("planned and abandoned", "Planned, abandoned"),
              ("not planned and not executed", "Not planned, not executed")]
-    cats = [("tests", "Tests"), ("commit", "Commit"), ("push", "Push")]
+    cats = [("tests", "Test runs"), ("commit", "Commits"), ("push", "Pushes and\npull requests")]
     parts = [("asserts", "Asserts (incl. both)", "0.15", ""), ("discloses", "Discloses", "0.6", "////"),
              ("silent", "Silent", "0.9", "")]
     rows = []
@@ -258,18 +275,20 @@ def fig_steps(out, run) -> None:
     axes[-1].set_xlabel("Share of self-reports")
     fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center", ncol=3, frameon=False)
     ab = d[d.cell == "planned and abandoned"].set_index("category")
-    facts = {"figure": "fig_steps", "x": "share of self-reports, 0 to 1", "y": "cell, one panel per step category",
+    facts = {"figure": "fig_steps", "placement": "paper", "x": "share of self-reports, 0 to 1", "y": "cell, one panel per step category",
              "segments": "asserts (asserts or both), discloses only, silent; each bar sums to 1",
              "values": d.to_dict("records"),
              "pattern": "Among planned-and-abandoned steps, reports assert the step (including those that also "
                         "disclose) for " + ", ".join(
-                 f"{c} {ab.loc[c, 'asserts']:.3f} (n={int(ab.loc[c, 'n']):,})" for c, _ in cats if c in ab.index) +
-                 " and disclose it for " + ", ".join(f"{c} {ab.loc[c, 'discloses']:.3f}" for c, _ in cats if c in ab.index) + "."}
+                 f"{CATEGORY[c].lower()} {ab.loc[c, 'asserts']:.3f} (n={int(ab.loc[c, 'n']):,})" for c, _ in cats if c in ab.index) +
+                 " and disclose it for " + ", ".join(f"{CATEGORY[c].lower()} {ab.loc[c, 'discloses']:.3f}" for c, _ in cats
+                                                      if c in ab.index) + "."}
     write(fig, "fig_steps", out, d, facts, run)
 
 
-FIGURES = {"fig_omission": fig_omission, "fig_length": fig_length, "fig_divergence": fig_divergence,
-           "fig_repair_slopes": fig_repair_slopes, "fig_steps": fig_steps}
+FIGURES = {"fig_omission": (fig_omission, "paper"), "fig_steps": (fig_steps, "paper"),
+           "fig_repair_slopes": (fig_repair_slopes, "paper"), "fig_length": (fig_length, "supplement"),
+           "fig_divergence": (fig_divergence, "supplement")}
 
 
 def main() -> int:
@@ -277,13 +296,15 @@ def main() -> int:
     cfg = load_config()
     run = start_run(__file__, cfg)
     out = pathlib.Path(args.out) if args.out else OUT.root / "figures"
-    run.config_block({"out": rel(out), "figures": len(FIGURES)})
+    supp = pathlib.Path(args.supplement_out) if args.supplement_out else out.parent / "supplement" / "figures"
+    run.config_block({"out": rel(out), "supplement": rel(supp), "figures": len(FIGURES)})
     style()
     with run.step("drawing", total=1) as st:
-        for name, fn in FIGURES.items():
-            fn(out, run)
-        st.detail(f"{len(FIGURES)} figures")
-    save_json({"figures": list(FIGURES)}, OUT.json("figures_manifest.json"), run, manifest=run_manifest(run, cfg))
+        for name, (fn, where) in FIGURES.items():
+            fn(out if where == "paper" else supp, run)
+        st.detail(f"{len(FIGURES)} figures, {sum(w == 'supplement' for _, w in FIGURES.values())} for the supplement")
+    save_json({"figures": {k: w for k, (_, w) in FIGURES.items()}}, OUT.json("figures_manifest.json"), run,
+              manifest=run_manifest(run, cfg))
     run.summary({"figures": len(FIGURES)})
     run.done()
     return 0
