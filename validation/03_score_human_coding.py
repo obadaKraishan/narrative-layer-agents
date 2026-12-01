@@ -698,6 +698,8 @@ def intercoder(df: pd.DataFrame, n_boot: int = N_BOOT, seed: int = SEED) -> list
             k = kappa_items(list(p.C1), list(p.C2), items, n_boot=n_boot, seed=seed)
             agree = (p.C1 == p.C2)
             ag = prop(agree.sum(), len(agree))
+            counts = lambda col: "; ".join(f"{v} {n}" for v, n in col.value_counts().sort_index().items())
+            base.update({"labels_c1": counts(p.C1), "labels_c2": counts(p.C2)})
             out.append({**base, "statistic": "kappa", "value": None if k is None else k["kappa"],
                         "ci_low": None if k is None else k["ci"][0], "ci_high": None if k is None else k["ci"][1],
                         "ci_analytic_low": None if k is None else k["ci_analytic"][0],
