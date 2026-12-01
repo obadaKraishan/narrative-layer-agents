@@ -467,7 +467,7 @@ def s_coding_by_task() -> str | None:
                     f"reader {est(t8['j2']['detector_missed_a_test_run'])}"]),
                  "not double-coded"])
     rows = [[esc(r[0])] + r[1:] for r in rows]
-    return longtable("p{2.0cm} p{2.6cm} p{8.0cm} p{3.0cm}", ["Task", "Sample", "Estimates [95\\% CI]", "Inter-coder"], rows,
+    return longtable("p{2.0cm} p{2.6cm} p{7.7cm} p{3.0cm}", ["Task", "Sample", "Estimates [95\\% CI]", "Inter-coder"], rows,
                      sources=[rel(_mt.SRC["coding"])],
                      note="Wilson 95% intervals for proportions; kappa, F1, ICC and gaps: percentile bootstrap over coded items, "
                           "5,000 resamples, seed 20260910; primary coder C1, second coder C2 on the overlap")
