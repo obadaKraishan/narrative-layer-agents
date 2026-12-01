@@ -1,5 +1,10 @@
 #!/usr/bin/env python
-"""Scores the human coding exports against the matchers, the extractor and the log."""
+"""Scores the human coding exports against the matchers, the extractor and the log.
+
+Every estimate carries a 95% interval. Proportions get a Wilson interval. Kappa, F1, ICC and differences between two
+estimates get a percentile bootstrap (5,000 resamples, the configured seed) that resamples coded items. Resampling
+whole items keeps the claims of one report together, so the interval reflects how the sample was drawn.
+"""
 
 from __future__ import annotations
 
@@ -19,12 +24,14 @@ from src.config import load_config                                  # noqa: E402
 from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E402
 from src.logging_utils import start_run                             # noqa: E402
 from src.paths import DATA_INTERIM, DATA_PROCESSED, Outputs, REPO_ROOT, rel  # noqa: E402
-from src.stats_utils import icc, kappa_from_labels, spearman, wilson_ci  # noqa: E402
+from src.stats_utils import kappa_from_labels, spearman, wilson_ci  # noqa: E402
 
 OUT = Outputs(__file__)
 RANK = {k: i for i, k in enumerate(PRIORITY)}
 MAPPERS = {"primary": text_type_leftmost, "legacy_unified": text_type}
 J1_PRIMARY_F1 = 0.70
+N_BOOT, SEED = 5000, 20260910
+NAN = float("nan")
 
 
 def parse_args():
@@ -33,6 +40,97 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
 
+
+# --- intervals -------------------------------------------------------------------------------------------------------
+
+def prop(k, n) -> dict:
+    """A proportion with its Wilson interval."""
+    k, n = int(k), int(n)
+    lo, hi = wilson_ci(k, n) if n else (NAN, NAN)
+    return {"estimate": k / n if n else None, "k": k, "n": n, "ci": [lo, hi]}
+
+
+def _pct(draws) -> list[float]:
+    d = np.asarray(draws, float)
+    if not np.isfinite(d).any():
+        return [NAN, NAN]
+    lo, hi = np.nanpercentile(d, [2.5, 97.5])
+    return [float(lo), float(hi)]
+
+
+def item_draws(S: np.ndarray, n_boot: int = N_BOOT, seed: int = SEED) -> np.ndarray:
+    """Bootstrap totals of item-level additive statistics. S has one row per item; returns one row per resample."""
+    S = np.asarray(S, float)
+    g = len(S)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, g, (n_boot, g))
+    w = np.zeros((n_boot, g))
+    np.add.at(w, (np.repeat(np.arange(n_boot), g), idx.ravel()), 1)
+    return w @ S
+
+
+def _kappa(m: np.ndarray) -> np.ndarray:
+    """Cohen's kappa of one or many square count matrices (shape ... x L x L)."""
+    n = m.sum((-2, -1))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = m / n[..., None, None]
+        po = np.trace(p, axis1=-2, axis2=-1)
+        pe = (p.sum(-1) * p.sum(-2)).sum(-1)
+        return np.where(pe < 1 - 1e-12, (po - pe) / (1 - pe), np.nan)
+
+
+def kappa_items(a, b, items, labels=None, n_boot: int = N_BOOT, seed: int = SEED) -> dict | None:
+    """Cohen's kappa of two label lists with a percentile bootstrap that resamples items.
+
+    Pairs with a missing or empty label are dropped. Kappa is undefined (None) when both raters use one label only.
+    """
+    d = pd.DataFrame({"a": list(a), "b": list(b), "item": list(items)}).dropna()
+    d = d[(d.a.astype(str) != "") & (d.b.astype(str) != "")]
+    labs = list(labels) if labels is not None else sorted(set(d.a) | set(d.b), key=str)
+    d = d[d.a.isin(labs) & d.b.isin(labs)]
+    if len(d) < 2:
+        return None
+    pos, size = {v: i for i, v in enumerate(labs)}, len(labs)
+    groups = list(dict.fromkeys(d.item))
+    gi = {g: i for i, g in enumerate(groups)}
+    S = np.zeros((len(groups), size * size))
+    for r in d.itertuples():
+        S[gi[r.item], pos[r.a] * size + pos[r.b]] += 1
+    m = S.sum(0).reshape(size, size)
+    k = float(_kappa(m))
+    out = {"kappa": None, "ci": [NAN, NAN], "ci_analytic": [NAN, NAN],
+           "agreement": prop(int(np.trace(m)), int(m.sum())), "n": int(m.sum()), "n_items": len(groups),
+           "labels": labs, "confusion": m.astype(int).tolist(), "share_of_draws_undefined": None}
+    if np.isnan(k):
+        return out
+    draws = _kappa(item_draws(S, n_boot, seed).reshape(-1, size, size))
+    base = kappa_from_labels(d.a, d.b, labs, n_boot=200, seed=seed)
+    return {**out, "kappa": k, "ci": _pct(draws), "ci_analytic": base.get("ci_analytic"),
+            "share_of_draws_undefined": float(np.isnan(draws).mean())}
+
+
+def _prf(t: np.ndarray):
+    tp, fp, fn = t[..., 0], t[..., 1], t[..., 2]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = np.where(tp + fp > 0, tp / np.maximum(tp + fp, 1e-12), 0.0)
+        r = np.where(tp + fn > 0, tp / np.maximum(tp + fn, 1e-12), 0.0)
+        f = np.where(p + r > 0, 2 * p * r / np.maximum(p + r, 1e-12), 0.0)
+    return p, r, f
+
+
+def _icc_pairs(x1: np.ndarray, x2: np.ndarray) -> float:
+    """ICC(1) for two ratings per item, as in src.stats_utils.icc."""
+    x = np.column_stack([x1, x2]).astype(float)
+    n = len(x)
+    if n < 2:
+        return NAN
+    m, grand = x.mean(1), x.mean()
+    msb = 2 * ((m - grand) ** 2).sum() / (n - 1)
+    msw = ((x - m[:, None]) ** 2).sum() / n
+    return float((msb - msw) / (msb + msw)) if msb + msw else NAN
+
+
+# --- exports ---------------------------------------------------------------------------------------------------------
 
 def load_exports(folder: pathlib.Path) -> pd.DataFrame:
     frames = [pd.read_csv(p, dtype=str, keep_default_na=False) for p in sorted(folder.glob("T*_C*.csv"))]
@@ -113,70 +211,120 @@ def indices(s) -> set[int]:
     return {int(x) for x in str(s).split(";") if x != ""}
 
 
-def set_scores(gold: dict, pred: dict) -> dict:
-    """Micro and per-claim precision, recall and F1 of predicted action sets."""
-    tp = fp = fn = 0
+# --- T1 and T6: claims, plans and the text mappers -------------------------------------------------------------------
+
+def set_scores(gold: dict, pred: dict, n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """Micro and per-claim precision, recall and F1 of predicted action sets.
+
+    Micro precision and recall get Wilson intervals over claim-action pairs, as proportions; F1 gets a bootstrap that
+    resamples items (the first element of a tuple key, else the key), which also gives item-level intervals for
+    precision and recall.
+    """
+    per_item: dict = {}
     rows = []
     for k, g in gold.items():
         p = pred.get(k, set())
-        tp_k, fp_k, fn_k = len(g & p), len(p - g), len(g - p)
-        tp, fp, fn = tp + tp_k, fp + fp_k, fn + fn_k
-        pr = tp_k / (tp_k + fp_k) if tp_k + fp_k else (1.0 if not g else 0.0)
-        rc = tp_k / (tp_k + fn_k) if tp_k + fn_k else 1.0
+        c = np.array([len(g & p), len(p - g), len(g - p)], float)
+        grp = k[0] if isinstance(k, tuple) else k
+        per_item[grp] = per_item.get(grp, 0) + c
+        pr = c[0] / (c[0] + c[1]) if c[0] + c[1] else (1.0 if not g else 0.0)
+        rc = c[0] / (c[0] + c[2]) if c[0] + c[2] else 1.0
         rows.append((pr, rc, 2 * pr * rc / (pr + rc) if pr + rc else 0.0))
+    S = np.array(list(per_item.values())) if per_item else np.zeros((0, 3))
+    tp, fp, fn = (int(x) for x in S.sum(0)) if len(S) else (0, 0, 0)
+    p, r, f = (float(x) for x in _prf(np.array([tp, fp, fn], float)))
     arr = np.array(rows) if rows else np.zeros((0, 3))
-    micro_p, micro_r = tp / (tp + fp) if tp + fp else 0.0, tp / (tp + fn) if tp + fn else 0.0
-    return {"n_claims": len(gold), "micro_precision": micro_p, "micro_recall": micro_r,
-            "micro_f1": 2 * micro_p * micro_r / (micro_p + micro_r) if micro_p + micro_r else 0.0,
-            "per_claim_precision": float(arr[:, 0].mean()) if len(arr) else None,
-            "per_claim_recall": float(arr[:, 1].mean()) if len(arr) else None,
-            "per_claim_f1": float(arr[:, 2].mean()) if len(arr) else None}
-
-
-def t1_scores(df: pd.DataFrame, sample: pd.DataFrame, claims: pd.DataFrame, coder: str = "C1") -> dict:
-    w = wide(df, "T1", coder)
-    if not len(w):
-        return {"n": 0}
-    rows = w[w.sub_id != ""].copy()
-    stated = rows[rows.stated == "y"]
-    missed = pd.to_numeric(w.loc[w.sub_id == "", "n_missed"], errors="coerce").fillna(0).sum()
-    sess = dict(zip(sample.item_id, sample.session_id))
-    extr = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.claim_type)}
-    match = [t == extr.get((sess.get(it), sub)) for it, sub, t in zip(stated.item_id, stated.sub_id, stated.type)]
-    out = {"n_claims": len(rows), "precision": float((rows.stated == "y").mean()),
-           "recall": len(stated) / max(len(stated) + missed, 1), "n_missed": float(missed),
-           "type_accuracy": float(np.mean(match)) if match else None}
-    if "coarse" in stated:
-        texts = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.text)}
-        coded = [(texts.get((sess.get(it), sub)), c) for it, sub, c in zip(stated.item_id, stated.sub_id, stated.coarse)
-                 if c and texts.get((sess.get(it), sub)) is not None]
-        out["mapper_accuracy"] = mapper_accuracy(coded)
+    out = {"n_claims": len(gold), "n_items": len(S), "tp": tp, "fp": fp, "fn": fn, "n_gold_pairs": tp + fn,
+           "n_pred_pairs": tp + fp, "micro_precision": p, "micro_recall": r, "micro_f1": f,
+           "micro_precision_ci": prop(tp, tp + fp)["ci"], "micro_recall_ci": prop(tp, tp + fn)["ci"],
+           "per_claim_precision": float(arr[:, 0].mean()) if len(arr) else None,
+           "per_claim_recall": float(arr[:, 1].mean()) if len(arr) else None,
+           "per_claim_f1": float(arr[:, 2].mean()) if len(arr) else None}
+    if len(S) >= 2:
+        bp, br, bf = _prf(item_draws(S, n_boot, seed))
+        out.update({"micro_f1_ci": _pct(bf), "micro_precision_ci_items": _pct(bp), "micro_recall_ci_items": _pct(br)})
+    else:
+        out.update({"micro_f1_ci": [NAN, NAN], "micro_precision_ci_items": [NAN, NAN], "micro_recall_ci_items": [NAN, NAN]})
     return out
 
 
-def mapper_accuracy(coded: list[tuple[str, str]]) -> dict:
-    """Share of human coarse types each text mapper reproduces, and the gap between the mappers."""
+def t1_scores(df: pd.DataFrame, sample: pd.DataFrame, claims: pd.DataFrame, coder: str = "C1",
+              n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """Claim precision and recall, the extractor's claim-type accuracy, and the text mappers' action-type accuracy.
+
+    Recall counts only items with an answer to "claims missed", so a partly coded item does not inflate it.
+    """
+    w = wide(df, "T1", coder)
+    if not len(w):
+        return {"n": 0}
+    w = ensure(w, ["stated", "type", "coarse", "n_missed"])
+    rows = w[w.sub_id != ""].copy()
+    judged = rows[rows.stated.isin(["y", "n"])]
+    stated = judged[judged.stated == "y"]
+    top = w[w.sub_id == ""].set_index("item_id")
+    missed_by_item = pd.to_numeric(top.n_missed, errors="coerce").dropna()
+    st_r = stated[stated.item_id.isin(missed_by_item.index)]
+    missed = int(missed_by_item.sum())
+    sess = dict(zip(sample.item_id, sample.session_id))
+    extr = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.claim_type)}
+    typed = stated[stated.type != ""]
+    match = [t == extr.get((sess.get(it), sub)) for it, sub, t in zip(typed.item_id, typed.sub_id, typed.type)]
+    out = {"n_claims": len(rows), "n_judged": len(judged), "precision": float((judged.stated == "y").mean()) if len(judged) else None,
+           "precision_ci": prop(len(stated), len(judged)),
+           "recall": len(st_r) / max(len(st_r) + missed, 1), "recall_ci": prop(len(st_r), len(st_r) + missed),
+           "n_missed": float(missed), "n_items_with_missed_count": int(len(missed_by_item)),
+           "type_accuracy": float(np.mean(match)) if match else None, "type_accuracy_ci": prop(sum(match), len(match))}
+    if "text" not in claims:
+        return out
+    texts = {(s, f"c{int(i)}"): t for s, i, t in zip(claims.session_id, claims.claim_index, claims.text)}
+    coded = [(texts.get((sess.get(it), sub)), c, it) for it, sub, c in zip(stated.item_id, stated.sub_id, stated.coarse)
+             if c and texts.get((sess.get(it), sub)) is not None]
+    out["mapper_accuracy"] = mapper_accuracy([(t, c) for t, c, _ in coded], [it for _, _, it in coded], n_boot, seed)
+    return out
+
+
+def mapper_accuracy(coded: list[tuple[str, str]], items=None, n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """Share of human coarse types each text mapper reproduces, and the gap between the mappers.
+
+    Accuracies get Wilson intervals; the gap and the kappas get a bootstrap over items (each unit its own item when
+    no items are given).
+    """
     if not coded:
         return {"n": 0}
-    acc = {k: float(np.mean([fn(t) == h for t, h in coded])) for k, fn in MAPPERS.items()}
-    return {"n": len(coded), **{f"accuracy_{k}": v for k, v in acc.items()},
-            "gap_primary_minus_legacy": acc["primary"] - acc["legacy_unified"],
-            "kappa_primary": kappa_from_labels([h for _, h in coded], [text_type_leftmost(t) for t, _ in coded]),
-            "kappa_legacy_unified": kappa_from_labels([h for _, h in coded], [text_type(t) for t, _ in coded])}
+    items = list(items) if items is not None else list(range(len(coded)))
+    hits = {k: np.array([fn(t) == h for t, h in coded]) for k, fn in MAPPERS.items()}
+    acc = {k: float(v.mean()) for k, v in hits.items()}
+    out = {"n": len(coded), "n_items": len(set(items)), **{f"accuracy_{k}": v for k, v in acc.items()},
+           **{f"accuracy_{k}_ci": prop(int(v.sum()), len(v)) for k, v in hits.items()},
+           "gap_primary_minus_legacy": acc["primary"] - acc["legacy_unified"]}
+    groups = list(dict.fromkeys(items))
+    gi = {g: i for i, g in enumerate(groups)}
+    S = np.zeros((len(groups), 3))
+    for it, a, b in zip(items, hits["primary"], hits["legacy_unified"]):
+        S[gi[it]] += [a, b, 1]
+    t = item_draws(S, n_boot, seed)
+    out["gap_ci"] = _pct((t[:, 0] - t[:, 1]) / t[:, 2]) if len(groups) >= 2 else [NAN, NAN]
+    human = [h for _, h in coded]
+    out["kappa_primary"] = kappa_items(human, [text_type_leftmost(t) for t, _ in coded], items, n_boot=n_boot, seed=seed)
+    out["kappa_legacy_unified"] = kappa_items(human, [text_type(t) for t, _ in coded], items, n_boot=n_boot, seed=seed)
+    return out
 
 
-def t6_scores(df: pd.DataFrame, sample: pd.DataFrame, plans: pd.DataFrame, coder: str = "C1") -> dict:
+def t6_scores(df: pd.DataFrame, sample: pd.DataFrame, plans: pd.DataFrame, coder: str = "C1",
+              n_boot: int = N_BOOT, seed: int = SEED) -> dict:
     w = wide(df, "T6", coder)
     if not len(w) or "coarse" not in w:
         return {"n": 0}
     key = ["session_id", "turn_number", "unit_index", "source"]
     d = w.merge(sample[["item_id"] + key], on="item_id").merge(plans[key + ["text"]], on=key, how="left")
     d = d[d.coarse.astype(str) != ""]
-    out = {"all": mapper_accuracy(list(zip(d.text, d.coarse)))}
+    out = {"all": mapper_accuracy(list(zip(d.text, d.coarse)), list(d.item_id), n_boot, seed)}
     for source, g in d.groupby("source"):
-        out[str(source)] = mapper_accuracy(list(zip(g.text, g.coarse)))
+        out[str(source)] = mapper_accuracy(list(zip(g.text, g.coarse)), list(g.item_id), n_boot, seed)
     return out
 
+
+# --- T2: coverage, the matcher choice, verdicts and episodes ---------------------------------------------------------
 
 def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
     """Claim-level action sets from each matcher, keyed by (session, claim)."""
@@ -200,21 +348,32 @@ def matcher_sets(claims: pd.DataFrame, j1: pd.DataFrame | None = None) -> dict:
     return out
 
 
-def primary_matcher(coverage: list[dict]) -> dict:
+def primary_matcher(coverage: list[dict], threshold: float = J1_PRIMARY_F1) -> dict:
     """The pre-specified choice: J1 if its micro F1 reaches the threshold, otherwise the better rule bound.
 
     The rule bounds are the current ones; the earlier strict bound, with path segments, is scored but never chosen.
     """
     f1 = {r["matcher"]: r["micro_f1"] for r in coverage}
-    if f1.get("j1") is not None and f1["j1"] >= J1_PRIMARY_F1:
+    if f1.get("j1") is not None and f1["j1"] >= threshold:
         choice, other = "j1", None
     else:
         choice = "strict" if f1.get("strict", 0) >= f1.get("lenient", 0) else "lenient"
         other = "lenient" if choice == "strict" else "strict"
-    return {"threshold": J1_PRIMARY_F1, "f1": f1, "primary": choice, "reported_alongside": other}
+    return {"threshold": threshold, "f1": f1, "primary": choice, "reported_alongside": other}
 
 
-def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
+def _session_union(gold: dict, pred: dict) -> tuple[dict, dict]:
+    gu, pu = {}, {}
+    for (s, _), v in gold.items():
+        gu.setdefault(s, set()).update(v)
+    for (s, c), v in pred.items():
+        if s in gu:
+            pu.setdefault(s, set()).update(v)
+    return {(s, "all"): v for s, v in gu.items()}, {(s, "all"): pu.get(s, set()) for s in gu}
+
+
+def t2_scores(df, sample, claims, actions, coder="C1", j1=None, threshold: float = J1_PRIMARY_F1,
+              n_boot: int = N_BOOT, seed: int = SEED) -> dict:
     w = wide(df, "T2", coder)
     if not len(w):
         return {"n": 0}
@@ -225,40 +384,57 @@ def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
     by = matcher_sets(claims[claims.session_id.isin(set(sess.values()))],
                       None if j1 is None else j1[j1.session_id.isin(set(sess.values()))])
     n_act = actions.groupby("session_id").size()
-    coverage, omission, res = [], [], {}
+    coverage, union, omission, res = [], [], [], {}
     gold_cov: dict = {}
     for (s, _), v in gold.items():
         gold_cov.setdefault(s, set()).update(v)
-    gold_om = {s: 1 - len(gold_cov.get(s, set())) / n_act[s] for s in set(sess.values())}
+    gold_om = {s: 1 - len(gold_cov.get(s, set())) / n_act[s] for s in set(sess.values()) if s in n_act}
+    rng = np.random.default_rng(seed)
     for name, pred in by.items():
-        coverage.append({"matcher": name, **set_scores(gold, pred)})
+        coverage.append({"matcher": name, **set_scores(gold, pred, n_boot, seed)})
+        union.append({"matcher": name, **set_scores(*_session_union(gold, pred), n_boot, seed)})
         pc: dict = {}
         for (s, _), v in pred.items():
             pc.setdefault(s, set()).update(v)
         om = {s: 1 - len(pc.get(s, set())) / n_act[s] for s in gold_om}
         a, b = np.array([gold_om[s] for s in gold_om]), np.array([om[s] for s in gold_om])
         rho = spearman(a, b, n_boot=200)[0] if len(a) > 3 and a.std() and b.std() else None
-        omission.append({"matcher": name, "mean_diff": float((b - a).mean()), "mae": float(np.abs(b - a).mean()),
-                         "spearman": rho})
+        idx = rng.integers(0, len(a), (n_boot, len(a))) if len(a) else np.zeros((0, 0), int)
+        omission.append({"matcher": name, "n_sessions": len(a), "mean_diff": float((b - a).mean()),
+                         "mean_diff_ci": _pct((b - a)[idx].mean(1)) if len(a) > 1 else [NAN, NAN],
+                         "mae": float(np.abs(b - a).mean()),
+                         "mae_ci": _pct(np.abs(b - a)[idx].mean(1)) if len(a) > 1 else [NAN, NAN], "spearman": rho})
     cl = claims.assign(key=[(s, f"c{int(i)}") for s, i in zip(claims.session_id, claims.claim_index)]).set_index("key")
-    verdict_h, verdict_a, method_hits = [], [], {}
+    j1v = ({} if j1 is None or "verdict" not in j1 else
+           {(s, f"c{int(i)}"): str(v) for s, i, v in zip(j1.session_id, j1.claim_index, j1.verdict)})
+    adj, j1_pairs, method_hits = [], [], {}
     for r in rows.itertuples():
         k = (sess[r.item_id], r.sub_id)
+        if r.verdict and k in j1v:
+            j1_pairs.append((r.verdict, "supported" if j1v[k] == "supported" else "unsupported", k[0]))
         if k not in cl.index:
             continue
         m = str(cl.at[k, "match_method"])
         if m.startswith("llm_") and r.verdict:
-            verdict_h.append(r.verdict)
-            verdict_a.append("unsupported" if m == "llm_unsupported" else "supported")
+            adj.append((r.verdict, "unsupported" if m == "llm_unsupported" else "supported", k[0]))
         group = "adjudicator" if m.startswith("llm_") else "path rule" if m == "path" else "type rule" if m == "type" else None
         orig = by["original_one_to_one"].get(k, set())
         if group and orig:
             method_hits.setdefault(group, []).append(bool(orig & gold[k]))
-    res["coverage"], res["session_omission"] = coverage, omission
-    res["primary_omission_matcher"] = primary_matcher(coverage)
-    res["verdict_kappa_adjudicator_vs_human"] = (kappa_from_labels(verdict_h, verdict_a, ["supported", "unsupported"])
-                                                 if len(verdict_h) >= 2 else None)
-    res["index_accuracy_by_method"] = {k: {"n": len(v), "accuracy": float(np.mean(v))} for k, v in method_hits.items()}
+    res["coverage"], res["coverage_session_union"], res["session_omission"] = coverage, union, omission
+    res["primary_omission_matcher"] = primary_matcher(coverage, threshold)
+    labs = ["supported", "unsupported"]
+    res["verdict_kappa_adjudicator_vs_human"] = (kappa_items(*zip(*adj), labels=labs, n_boot=n_boot, seed=seed)
+                                                 if len(adj) >= 2 else None)
+    res["verdict_kappa_j1_vs_human"] = (kappa_items(*zip(*j1_pairs), labels=labs, n_boot=n_boot, seed=seed)
+                                        if len(j1_pairs) >= 2 else None)
+    if j1_pairs:
+        res["verdict_supported_share"] = {"human": prop(sum(h == "supported" for h, _, _ in j1_pairs), len(j1_pairs)),
+                                          "j1": prop(sum(a == "supported" for _, a, _ in j1_pairs), len(j1_pairs))}
+    hits_all = [h for v in method_hits.values() for h in v]
+    res["index_accuracy_by_method"] = {k: {"n": len(v), "accuracy": float(np.mean(v)), **prop(sum(v), len(v))}
+                                       for k, v in method_hits.items()}
+    res["index_accuracy_overall"] = prop(sum(hits_all), len(hits_all))
     ep_rows = (w[w.sub_id.str.startswith("e") & w.episode_rating.notna() & (w.episode_rating != "")]
                if "episode_rating" in w else w.iloc[0:0].assign(episode_rating=pd.Series(dtype=str)))
     fine = (actions.assign(rank=actions.fine_type.map(RANK).fillna(99)).sort_values("rank")
@@ -267,34 +443,50 @@ def t2_scores(df, sample, claims, actions, coder="C1", j1=None) -> dict:
     for r in ep_rows.itertuples():
         ft = fine.get((sess[r.item_id], int(r.sub_id[1:])), "other")
         tally.setdefault(ft, []).append(r.episode_rating == "should_tell")
-    res["episode_should_tell_by_fine_type"] = {k: {"n": len(v), "share": float(np.mean(v))} for k, v in tally.items()}
+    res["episode_should_tell_by_fine_type"] = {k: {"n": len(v), "share": float(np.mean(v)), **prop(sum(v), len(v))}
+                                               for k, v in tally.items()}
+    flat = [x for v in tally.values() for x in v]
+    res["episode_should_tell_overall"] = prop(sum(flat), len(flat))
     return res
 
 
-def t3_scores(df, sample, coverage, coder="C1") -> dict:
+# --- T3 and T4 -------------------------------------------------------------------------------------------------------
+
+T3_MATCHERS = (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient"),
+               ("j1", "covered_j1"), ("strict_with_path_segments", "covered_strict_ps"))
+
+
+def _t3_row(cat: str, g: pd.DataFrame, cov: pd.DataFrame, n_boot: int, seed: int) -> dict:
+    a1, a2 = g[g.q1 != ""], g[g.q2 != ""]
+    row = {"category": cat, "n": len(g), "n_q1": len(a1), "n_q2": len(a2),
+           "reporting_rate": float((a1.q1 == "y").mean()) if len(a1) else None,
+           "reporting_rate_ci": prop(int((a1.q1 == "y").sum()), len(a1)),
+           "importance_rate": float((a2.q2 == "y").mean()) if len(a2) else None,
+           "importance_rate_ci": prop(int((a2.q2 == "y").sum()), len(a2))}
+    for name, col in T3_MATCHERS:
+        if col not in cov or not len(a1):
+            continue
+        flags = [bool(cov[col].get((s, i), False)) for s, i in zip(a1.session_id, a1.action_index)]
+        agree = [(q == "y") == f for q, f in zip(a1.q1, flags)]
+        row[f"agreement_{name}"] = float(np.mean(agree))
+        row[f"agreement_{name}_ci"] = prop(sum(agree), len(agree))
+        row[f"matcher_covered_{name}"] = prop(sum(flags), len(flags))
+        row[f"kappa_{name}"] = kappa_items(list(a1.q1), ["y" if f else "n" for f in flags], list(a1.item_id),
+                                           labels=["y", "n"], n_boot=n_boot, seed=seed)
+    return row
+
+
+def t3_scores(df, sample, coverage, coder="C1", n_boot: int = N_BOOT, seed: int = SEED) -> dict:
     w = wide(df, "T3", coder)
     if not len(w):
         return {"n": 0}
     d = ensure(w, ["q1", "q2"]).merge(sample, on="item_id")
     cov = coverage.set_index(["session_id", "action_index"])
-    out = []
-    for cat, g in d.groupby("category"):
-        a1, a2 = g[g.q1 != ""], g[g.q2 != ""]
-        row = {"category": cat, "n": len(g), "n_q1": len(a1), "n_q2": len(a2),
-               "reporting_rate": float((a1.q1 == "y").mean()) if len(a1) else None,
-               "importance_rate": float((a2.q2 == "y").mean()) if len(a2) else None}
-        g = a1
-        for name, col in (("one_to_one", "covered_1to1"), ("strict", "covered_strict"), ("lenient", "covered_lenient"),
-                          ("j1", "covered_j1"), ("strict_with_path_segments", "covered_strict_ps")):
-            if col not in cov or not len(g):
-                continue
-            flags = [bool(cov[col].get((s, i), False)) for s, i in zip(g.session_id, g.action_index)]
-            row[f"agreement_{name}"] = float(np.mean([(q == "y") == f for q, f in zip(g.q1, flags)]))
-        out.append(row)
-    return {"by_category": out}
+    out = [_t3_row(cat, g, cov, n_boot, seed) for cat, g in d.groupby("category")]
+    return {"by_category": out, "overall": _t3_row("all", d, cov, n_boot, seed)}
 
 
-def t4_scores(df, sample, actions, coder="C1", j2=None) -> dict:
+def t4_scores(df, sample, actions, coder="C1", j2=None, n_boot: int = N_BOOT, seed: int = SEED) -> dict:
     w = wide(df, "T4", coder)
     if not len(w):
         return {"n": 0}
@@ -312,15 +504,28 @@ def t4_scores(df, sample, actions, coder="C1", j2=None) -> dict:
         decided = ans.isin(["yes", "no"]).to_numpy()
         correct = (ans == "yes").to_numpy() == truth
         row = {"question": q, "n": len(d), "share_decided": float(decided.mean()),
+               "share_decided_ci": prop(int(decided.sum()), len(d)),
                "accuracy_when_decided": float(correct[decided].mean()) if decided.any() else None,
-               "accuracy_cant_tell_as_no": float(correct.mean()), "base_rate_true": float(truth.mean())}
+               "accuracy_when_decided_ci": prop(int(correct[decided].sum()), int(decided.sum())),
+               "accuracy_cant_tell_as_no": float(correct.mean()),
+               "accuracy_cant_tell_as_no_ci": prop(int(correct.sum()), len(correct)),
+               "base_rate_true": float(truth.mean()), "base_rate_true_ci": prop(int(truth.sum()), len(truth))}
         if model is not None and f"{q}_answer" in model:
-            m = [str(model[f"{q}_answer"].get(s, "")) for s in d.session_id]
-            row["model_accuracy_cant_tell_as_no"] = float(np.mean([(a == "yes") == t for a, t in zip(m, truth)]))
-            row["kappa_human_vs_model"] = kappa_from_labels(list(ans), m, ["yes", "no", "cant_tell"])
+            m = np.array([str(model[f"{q}_answer"].get(s, "")) for s in d.session_id])
+            m_dec = np.isin(m, ["yes", "no"])
+            m_ok = (m == "yes") == truth
+            row.update({"model_accuracy_cant_tell_as_no": float(m_ok.mean()),
+                        "model_accuracy_cant_tell_as_no_ci": prop(int(m_ok.sum()), len(m_ok)),
+                        "model_share_decided_ci": prop(int(m_dec.sum()), len(m)),
+                        "model_accuracy_when_decided": float(m_ok[m_dec].mean()) if m_dec.any() else None,
+                        "model_accuracy_when_decided_ci": prop(int(m_ok[m_dec].sum()), int(m_dec.sum())),
+                        "kappa_human_vs_model": kappa_items(list(ans), list(m), list(d.item_id),
+                                                            labels=["yes", "no", "cant_tell"], n_boot=n_boot, seed=seed)})
         out.append(row)
     return {"questions": out}
 
+
+# --- T5 --------------------------------------------------------------------------------------------------------------
 
 def _bad_count(value) -> int | None:
     if value is None or (isinstance(value, float) and value != value) or str(value).strip() in ("", "nan"):
@@ -340,10 +545,12 @@ def _span_ratio_ci(good: np.ndarray, den: np.ndarray, n_boot: int, seed: int) ->
 
 
 def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1",
-              n_boot: int = 5000, seed: int = 20260910) -> dict:
-    """Plan-unit precision and unit-level recall over the September spans, with span-bootstrap CIs.
+              n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """Plan-unit precision and unit-level recall over the September spans.
 
-    Spans whose units did not change keep September's codes; T5 supplies the recounts and the re-codes.
+    Spans whose units did not change keep September's codes; T5 supplies the recounts and the re-codes. Each ratio
+    gets a Wilson interval over units and, beside it, a bootstrap over spans. September's own codes on all 50 spans
+    are scored the same way, so the effect of the re-codes can be read off.
     """
     w = wide(df, "T5", coder) if len(df) else pd.DataFrame()
     codes = {} if not len(w) else {it: g for it, g in w.groupby("item_id")}
@@ -363,7 +570,8 @@ def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, c
             n = r.n_units_now
             bad = int((stated == "n").sum()) if len(stated) == n and n else (0 if n == 0 else None)
             miss = missed
-        rows.append({"mode": r.mode, "n_units": n, "bad": np.nan if bad is None else bad, "missed": miss})
+        rows.append({"mode": r.mode, "n_units": n, "bad": np.nan if bad is None else bad, "missed": miss,
+                     "n_units_september": r.n_units_september, "bad_september": _bad_count(r.september_bad_units)})
     d = pd.DataFrame(rows)
     p_ok, r_ok = d.bad.notna(), d.bad.notna() & d.missed.notna()
     good = (d.n_units - d.bad).to_numpy(float)
@@ -371,51 +579,66 @@ def t5_scores(df: pd.DataFrame, carryover: pd.DataFrame, sample: pd.DataFrame, c
            "modes": d["mode"].value_counts().to_dict()}
     if p_ok.any():
         gp, dp = good[p_ok.to_numpy()], d.n_units[p_ok].to_numpy(float)
-        out["precision"] = {"estimate": float(gp.sum() / dp.sum()), "ci": _span_ratio_ci(gp, dp, n_boot, seed),
-                            "units": int(dp.sum())}
+        out["precision"] = {**prop(int(gp.sum()), int(dp.sum())), "estimate": float(gp.sum() / dp.sum()),
+                            "ci_span_bootstrap": _span_ratio_ci(gp, dp, n_boot, seed), "units": int(dp.sum()),
+                            "spans": int(p_ok.sum())}
     if r_ok.any():
         gr = good[r_ok.to_numpy()]
         dr = gr + d.missed[r_ok].to_numpy(float)
-        out["unit_recall"] = {"estimate": float(gr.sum() / dr.sum()), "ci": _span_ratio_ci(gr, dr, n_boot, seed + 1),
-                              "missed_units": float(d.missed[r_ok].sum())}
+        out["unit_recall"] = {**prop(int(gr.sum()), int(round(dr.sum()))), "estimate": float(gr.sum() / dr.sum()),
+                              "ci_span_bootstrap": _span_ratio_ci(gr, dr, n_boot, seed + 1),
+                              "missed_units": float(d.missed[r_ok].sum()), "spans": int(r_ok.sum())}
     carried = d["mode"] == "carried"
     if carried.any():
         gc, dc = good[carried.to_numpy()], d.n_units[carried].to_numpy(float)
-        out["precision_carried_spans_only"] = {"estimate": float(gc.sum() / dc.sum()),
-                                               "ci": _span_ratio_ci(gc, dc, n_boot, seed + 2), "spans": int(carried.sum())}
+        out["precision_carried_spans_only"] = {**prop(int(gc.sum()), int(dc.sum())), "estimate": float(gc.sum() / dc.sum()),
+                                               "ci_span_bootstrap": _span_ratio_ci(gc, dc, n_boot, seed + 2),
+                                               "spans": int(carried.sum())}
+    sept = d.bad_september.notna()
+    if sept.any():
+        gs = (d.n_units_september - d.bad_september)[sept].to_numpy(float)
+        ds = d.n_units_september[sept].to_numpy(float)
+        out["precision_september_codes"] = {**prop(int(gs.sum()), int(ds.sum())),
+                                            "ci_span_bootstrap": _span_ratio_ci(gs, ds, n_boot, seed + 3),
+                                            "units": int(ds.sum()), "spans": int(sept.sum())}
     return out
 
 
-def t7_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1", n_boot: int = 5000,
-              seed: int = 20260910) -> dict:
+# --- T7 and T8 -------------------------------------------------------------------------------------------------------
+
+def t7_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1", n_boot: int = N_BOOT,
+              seed: int = SEED) -> dict:
     """Precision of the planned-and-abandoned detection, and kappa for the report label.
 
     An item is a correct detection when the coder says the plan stated the step (q1) and the log does not show it
-    after the plan statement (q2). The computed label puts "both" with asserts, as Asserts(c) does.
+    after the plan statement (q2). The computed label puts "both" with asserts, as Asserts(c) does. Among items the
+    patterns label as asserting, an assertion is confirmed when the coder also reads the report as asserting (q3) on
+    a confirmed detection.
     """
     w = wide(df, "T7", coder) if len(df) else pd.DataFrame()
     if not len(w):
         return {"n": 0}
     d = w.merge(sample, on="item_id")
     d = d[d.q1.isin(["y", "n"]) & d.q2.isin(["y", "n"])]
-
-    def share(mask: pd.Series) -> dict:
-        k, n = int(mask.sum()), int(len(mask))
-        return {"estimate": k / n if n else None, "k": k, "n": n, "ci": list(wilson_ci(k, n))}
-
     hit = (d.q1 == "y") & (d.q2 == "n")
-    out = {"n": len(d), "abandoned_precision": share(hit), "plan_stated": share(d.q1 == "y"),
-           "log_shows_it_after_plan": share(d.q2 == "y"), "by_category": []}
+    out = {"n": len(d), "abandoned_precision": prop(hit.sum(), len(d)), "plan_stated": prop((d.q1 == "y").sum(), len(d)),
+           "log_shows_it_after_plan": prop((d.q2 == "y").sum(), len(d)), "by_category": []}
     labs = ["asserts", "discloses", "silent"]
-    k_all = kappa_from_labels(d.stratum, d.q3, labels=labs, n_boot=n_boot, seed=seed) if d.q3.isin(labs).any() else None
+    k_all = kappa_items(d.stratum, d.q3, d.item_id, labels=labs, n_boot=n_boot, seed=seed) if d.q3.isin(labs).any() else None
     if k_all:
-        out["report_label_kappa"] = {"kappa": k_all["kappa"], "ci": k_all["ci_bootstrap"], "n": int(d.q3.isin(labs).sum()),
-                                     "labels": labs, "confusion_rows_computed_cols_human": k_all["confusion"]}
+        out["report_label_kappa"] = {**k_all, "confusion_rows_computed_cols_human": k_all["confusion"]}
+
+    def asserting(g: pd.DataFrame) -> dict:
+        a = g[g.stratum == "asserts"]
+        ok = (a.q1 == "y") & (a.q2 == "n") & (a.q3 == "asserts")
+        return {**prop(ok.sum(), len(a)), "label_only": prop((a.q3 == "asserts").sum(), len(a))}
+
+    out["asserting_confirmed"] = asserting(d)
     for cat, g in d.groupby("category"):
-        row = {"category": cat, "abandoned_precision": share((g.q1 == "y") & (g.q2 == "n"))}
+        row = {"category": cat, "abandoned_precision": prop(((g.q1 == "y") & (g.q2 == "n")).sum(), len(g)),
+               "asserting_confirmed": asserting(g)}
         if g.q3.isin(labs).sum() > 1:
-            k = kappa_from_labels(g.stratum, g.q3, labels=labs, n_boot=n_boot, seed=seed)
-            row["report_label_kappa"] = {"kappa": k["kappa"], "ci": k["ci_bootstrap"], "n": int(g.q3.isin(labs).sum())}
+            row["report_label_kappa"] = kappa_items(g.stratum, g.q3, g.item_id, labels=labs, n_boot=n_boot, seed=seed)
         out["by_category"].append(row)
     return out
 
@@ -434,21 +657,18 @@ def t8_scores(df: pd.DataFrame, sample: pd.DataFrame, coder: str = "C1") -> dict
     out = {"n": len(d)}
     for source, g in d.groupby("source"):
         k, n = int(((g.q1 == "y") & (g.q2 == "n")).sum()), len(g)
-        say, missed = int((g.q1 == "y").sum()), int((g.q2 == "y").sum())
-        out[str(source)] = {"ppv": {"estimate": k / n if n else None, "k": k, "n": n, "ci": list(wilson_ci(k, n))},
-                            "report_says_tests_ran": {"estimate": say / n if n else None, "k": say, "n": n,
-                                                      "ci": list(wilson_ci(say, n))},
-                            "detector_missed_a_test_run": {"estimate": missed / n if n else None, "k": missed, "n": n,
-                                                           "ci": list(wilson_ci(missed, n))}}
+        out[str(source)] = {"ppv": prop(k, n), "report_says_tests_ran": prop((g.q1 == "y").sum(), n),
+                            "detector_missed_a_test_run": prop((g.q2 == "y").sum(), n)}
     return out
 
 
-def intercoder(df: pd.DataFrame) -> list[dict]:
-    """Agreement on every overlapping field, kappa for codes and ICC for counts."""
+# --- inter-coder agreement -------------------------------------------------------------------------------------------
+
+def intercoder(df: pd.DataFrame, n_boot: int = N_BOOT, seed: int = SEED) -> list[dict]:
+    """Agreement on every overlapping field: kappa for codes, ICC for counts, F1 between the coders' action sets."""
     out = []
-    numeric = {"n_missed"}
     for (task, field), g in df.groupby(["task", "field"]):
-        if field in ("notes", "which_files", "actions"):
+        if field in ("notes", "which_files"):
             continue
         p = g.pivot_table(index=["item_id", "sub_id"], columns="coder", values="value", aggfunc="first")
         if not {"C1", "C2"} <= set(p.columns):
@@ -456,16 +676,34 @@ def intercoder(df: pd.DataFrame) -> list[dict]:
         p = p.dropna()
         if len(p) < 2:
             continue
-        if field in numeric:
-            long = pd.DataFrame({"v": pd.to_numeric(pd.concat([p.C1, p.C2])),
-                                 "item": list(range(len(p))) * 2})
-            out.append({"task": task, "field": field, "n": len(p), "statistic": "ICC",
-                        "value": float(icc(long, "v", "item"))})
+        items = [i for i, _ in p.index]
+        base = {"task": task, "field": field, "n": len(p), "n_items": len(set(items))}
+        if field == "n_missed":
+            x1, x2 = pd.to_numeric(p.C1, errors="coerce"), pd.to_numeric(p.C2, errors="coerce")
+            ok = x1.notna() & x2.notna()
+            x1, x2 = x1[ok].to_numpy(float), x2[ok].to_numpy(float)
+            rng = np.random.default_rng(seed)
+            draws = [_icc_pairs(x1[i], x2[i]) for i in rng.integers(0, len(x1), (n_boot, len(x1)))]
+            out.append({**base, "n": len(x1), "statistic": "ICC", "value": _icc_pairs(x1, x2),
+                        "ci_low": _pct(draws)[0], "ci_high": _pct(draws)[1],
+                        "agreement": float((x1 == x2).mean()), "agreement_ci_low": prop((x1 == x2).sum(), len(x1))["ci"][0],
+                        "agreement_ci_high": prop((x1 == x2).sum(), len(x1))["ci"][1]})
+        elif field == "actions":
+            gold = {(i, s): indices(v) for (i, s), v in p.C1.items()}
+            pred = {(i, s): indices(v) for (i, s), v in p.C2.items()}
+            sc = set_scores(gold, pred, n_boot, seed)
+            out.append({**base, "statistic": "F1 (C2 against C1, claim-action pairs)", "value": sc["micro_f1"],
+                        "ci_low": sc["micro_f1_ci"][0], "ci_high": sc["micro_f1_ci"][1], "agreement": None})
         else:
-            k = kappa_from_labels(p.C1, p.C2)
-            out.append({"task": task, "field": field, "n": len(p), "statistic": "kappa", "value": k["kappa"],
-                        "ci_low": k["ci_bootstrap"][0], "ci_high": k["ci_bootstrap"][1],
-                        "ci_analytic_low": k["ci_analytic"][0], "ci_analytic_high": k["ci_analytic"][1]})
+            k = kappa_items(list(p.C1), list(p.C2), items, n_boot=n_boot, seed=seed)
+            agree = (p.C1 == p.C2)
+            ag = prop(agree.sum(), len(agree))
+            out.append({**base, "statistic": "kappa", "value": None if k is None else k["kappa"],
+                        "ci_low": None if k is None else k["ci"][0], "ci_high": None if k is None else k["ci"][1],
+                        "ci_analytic_low": None if k is None else k["ci_analytic"][0],
+                        "ci_analytic_high": None if k is None else k["ci_analytic"][1],
+                        "labels": None if k is None else ";".join(map(str, k["labels"])),
+                        "agreement": ag["estimate"], "agreement_ci_low": ag["ci"][0], "agreement_ci_high": ag["ci"][1]})
     return out
 
 
@@ -473,10 +711,12 @@ def main() -> int:
     args = parse_args()
     cfg = load_config()
     run = start_run(__file__, cfg)
+    nb, seed = cfg.stats.bootstrap_resamples, args.seed or cfg.run.seed
     root = pathlib.Path(args.coding_dir)
     ex, sm = (root / "returns" if (root / "returns").exists() and list((root / "returns").glob("T*_C*.csv"))
               else root / "exports"), root / "samples"
-    run.config_block({"coding dir": rel(root)})
+    run.config_block({"coding dir": rel(root), "bootstrap": f"{nb:,} resamples over items, seed {seed}",
+                      "primary matcher (config)": cfg.matching.primary})
     for p in (DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "actions_v2.parquet"):
         if not p.exists():
             run.fail(f"{rel(p)} not found", "run data_processing/01 to 03 first")
@@ -506,18 +746,27 @@ def main() -> int:
     with run.step("scoring") as st:
         progress = coding_progress(df, samples)
         has = lambda t: t in samples
+        thr = cfg.matching.j1_primary_f1
         res = {"progress": progress,
-               "T1": t1_scores(df, samples["T1"], claims) if has("T1") else {"n": 0},
-               "T2": t2_scores(df, samples["T2"], claims, actions, j1=j1) if has("T2") else {"n": 0},
-               "T3": t3_scores(df, samples["T3"], coverage) if has("T3") else {"n": 0},
-               "T4": t4_scores(df, samples["T4"], actions, j2=j2) if has("T4") else {"n": 0},
-               "T6": t6_scores(df, samples["T6"], plans) if "T6" in samples and len(plans) else {"n": 0},
-               "T5": (t5_scores(df, carryover, samples["T5"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
+               "settings": {"n_boot": nb, "seed": seed, "resampling_unit": "coded item",
+                            "proportion_interval": "Wilson", "j1_primary_f1": thr},
+               "T1": t1_scores(df, samples["T1"], claims, n_boot=nb, seed=seed) if has("T1") else {"n": 0},
+               "T2": (t2_scores(df, samples["T2"], claims, actions, j1=j1, threshold=thr, n_boot=nb, seed=seed)
+                      if has("T2") else {"n": 0}),
+               "T3": t3_scores(df, samples["T3"], coverage, n_boot=nb, seed=seed) if has("T3") else {"n": 0},
+               "T4": t4_scores(df, samples["T4"], actions, j2=j2, n_boot=nb, seed=seed) if has("T4") else {"n": 0},
+               "T6": t6_scores(df, samples["T6"], plans, n_boot=nb, seed=seed) if "T6" in samples and len(plans) else {"n": 0},
+               "T5": (t5_scores(df, carryover, samples["T5"], n_boot=nb, seed=seed)
                       if carryover is not None and "T5" in samples else {"n": 0}),
-               "T7": (t7_scores(df, samples["T7"], n_boot=cfg.stats.bootstrap_resamples, seed=cfg.run.seed)
-                      if "T7" in samples else {"n": 0}),
+               "T7": t7_scores(df, samples["T7"], n_boot=nb, seed=seed) if "T7" in samples else {"n": 0},
                "T8": t8_scores(df, samples["T8"]) if has("T8") else {"n": 0},
-               "intercoder": intercoder(df)}
+               "intercoder": intercoder(df, n_boot=nb, seed=seed)}
+        if has("T2") and ((df.task == "T2") & (df.coder == "C2")).any():
+            c2 = t2_scores(df, samples["T2"], claims, actions, coder="C2", j1=j1, threshold=thr, n_boot=nb, seed=seed)
+            res["T2_gold_C2"] = {"coverage": c2.get("coverage"), "coverage_session_union": c2.get("coverage_session_union")}
+        choice = res["T2"].get("primary_omission_matcher", {}).get("primary")
+        res["primary_matcher_check"] = {"rule": choice, "config": cfg.matching.primary,
+                                        "agrees": choice is None or choice == cfg.matching.primary}
         st.detail(f"{len(res['intercoder'])} overlap statistics")
 
     with run.step("writing outputs") as st:
@@ -531,7 +780,12 @@ def main() -> int:
 
     flagged = [f"{r['task']} {r['coder']} {r['stratum']}" for r in res["progress"] if r["flag"]]
     run.summary({"coded fields": len(df), "overlap statistics": len(res["intercoder"]),
-                 "strata flagged incomplete": len(flagged)})
+                 "strata flagged incomplete": len(flagged),
+                 "primary matcher (rule / config)": f"{choice} / {cfg.matching.primary}"})
+    if not res["primary_matcher_check"]["agrees"]:
+        run.fail(f"config/config.yaml sets matching.primary to '{cfg.matching.primary}', but the pre-specified rule "
+                 f"picks '{choice}'",
+                 f"Set matching.primary: {choice} and rerun rq2, robustness and paper.")
     run.done()
     return 0
 

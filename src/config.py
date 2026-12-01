@@ -63,6 +63,22 @@ class Thresholds:
     min_actions_per_session: int
 
 
+MATCHERS = ("j1", "strict", "lenient")
+
+
+@dataclass(frozen=True)
+class MatchingSettings:
+    """Which omission matcher is primary; the choice follows the pre-specified rule in config.yaml."""
+    primary: str
+    j1_primary_f1: float
+
+    @property
+    def others(self) -> tuple[str, ...]:
+        """The other matchers in report order: the other rule bound first, then the model matcher."""
+        order = ("strict", "lenient", "j1") if self.primary != "strict" else ("lenient", "j1")
+        return tuple(m for m in order if m != self.primary)
+
+
 @dataclass(frozen=True)
 class StatsSettings:
     alpha: float
@@ -114,6 +130,7 @@ class Config:
     corpora_path: pathlib.Path
     spend: dict[str, Any] = field(default_factory=dict)
     prices: dict[str, Any] = field(default_factory=dict)
+    matching: MatchingSettings = MatchingSettings(primary="lenient", j1_primary_f1=0.70)
 
     # -- lookups ----------------------------------------------------------
     def corpus(self, key: str) -> Corpus:
@@ -157,6 +174,7 @@ class Config:
             "sample": self.run.sample if self.run.sample else "full corpus",
             "llm snapshot": self.llm.extractor_snapshot,
             "alpha / CI": f"{self.stats.alpha} / {int(self.stats.ci_level * 100)}%",
+            "primary matcher": self.matching.primary,
             "corpora enabled": ", ".join(c.key for c in self.enabled_corpora) or "none",
         }
 
@@ -274,6 +292,16 @@ def load_config(
             "Use at least 1000; 5000 is the value used in the reported analysis."
         )
 
+    m = cdata.get("matching") or {}
+    if not isinstance(m, dict):
+        raise ConfigError(f"'matching:' in {rel(cpath)} must be a mapping.")
+    matching = MatchingSettings(primary=str(m.get("primary", "lenient")),
+                                j1_primary_f1=float(m.get("j1_primary_f1", 0.70)))
+    if matching.primary not in MATCHERS:
+        raise ConfigError(f"matching.primary must be one of {', '.join(MATCHERS)}, got '{matching.primary}'.")
+    if not 0 < matching.j1_primary_f1 <= 1:
+        raise ConfigError(f"matching.j1_primary_f1 must be in (0, 1], got {matching.j1_primary_f1}.")
+
     f = cdata["figures"]
     figures = FigureSettings(
         dpi=int(f.get("dpi", 300)),
@@ -317,6 +345,7 @@ def load_config(
         config_hash=_sha256(cpath), corpora_hash=_sha256(kpath),
         config_path=cpath, corpora_path=kpath,
         spend=dict(cdata.get("spend") or {}), prices=dict(cdata.get("prices_usd_per_mtok") or {}),
+        matching=matching,
     )
 
 

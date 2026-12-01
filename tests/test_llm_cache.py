@@ -40,3 +40,12 @@ def test_cache_key_is_stable(tmp_path):
     c = client(tmp_path)
     assert c._key("s", "u", 0) == client(tmp_path)._key("s", "u", 0)
     assert c._key("s", "u", 0) != c._key("s", "u!", 0)
+
+
+def test_environment_switch_makes_every_call_cache_only(tmp_path, monkeypatch):
+    c = client(tmp_path)
+    seed(c, "s", "u1", '["ok"]')
+    c._one_call = lambda *a, **k: (_ for _ in ()).throw(AssertionError("model was called"))
+    monkeypatch.setenv("NLA_CACHE_ONLY", "1")
+    res = c.map([("s", "u1"), ("s", "u2")], workers=2)
+    assert res[0].text == '["ok"]' and res[1].error == "cache miss" and c.stats["api_call"] == 0

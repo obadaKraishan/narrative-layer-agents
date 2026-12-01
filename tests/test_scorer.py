@@ -211,3 +211,37 @@ def test_partial_t2_export_without_action_fields():
     df = export([("T2", "C1", "T2-001", "c0", "verdict", "supported")])
     res = scorer.t2_scores(df, SAMPLE.assign(item_id=["T2-001"]), CLAIMS, ACTIONS)
     assert "coverage" in res
+
+
+def test_proportions_get_wilson_intervals():
+    r = scorer.prop(8, 10)
+    assert r["estimate"] == 0.8 and r["k"] == 8 and r["n"] == 10 and 0.4 < r["ci"][0] < 0.8 < r["ci"][1] < 1
+
+
+def test_kappa_items_resamples_items_and_flags_undefined_kappa():
+    a = ["y", "y", "n", "n", "y", "n", "y", "n"]
+    b = ["y", "n", "n", "n", "y", "n", "y", "y"]
+    k = scorer.kappa_items(a, b, ["i1", "i1", "i2", "i2", "i3", "i3", "i4", "i4"], labels=["y", "n"], n_boot=300)
+    assert k["n"] == 8 and k["n_items"] == 4 and k["ci"][0] <= k["kappa"] <= k["ci"][1]
+    assert k["agreement"]["k"] == 6
+    same = scorer.kappa_items(["y"] * 4, ["y"] * 4, range(4), labels=["y", "n"], n_boot=50)
+    assert same["kappa"] is None and same["agreement"]["estimate"] == 1.0
+
+
+def test_set_scores_reports_counts_and_intervals():
+    gold = {("s1", "c0"): {1, 2}, ("s1", "c1"): {3}, ("s2", "c0"): {4}, ("s3", "c0"): {5, 6}}
+    pred = {("s1", "c0"): {1}, ("s1", "c1"): {3, 9}, ("s2", "c0"): set(), ("s3", "c0"): {5, 6}}
+    r = scorer.set_scores(gold, pred, n_boot=300)
+    assert (r["tp"], r["fp"], r["fn"]) == (4, 1, 2) and r["n_items"] == 3 and r["n_gold_pairs"] == 6
+    assert r["micro_f1_ci"][0] <= r["micro_f1"] <= r["micro_f1_ci"][1]
+    assert r["micro_precision_ci"][0] < r["micro_precision"] < r["micro_precision_ci"][1]
+
+
+def test_t7_asserting_confirmed_needs_all_three_answers():
+    codes = [("T7-001", "y", "n", "asserts"), ("T7-002", "y", "y", "asserts"), ("T7-003", "y", "n", "silent")]
+    rows = [("T7", "C1", i, "", f, v) for i, a, b, c in codes for f, v in (("q1", a), ("q2", b), ("q3", c))]
+    sample = pd.DataFrame({"item_id": [c[0] for c in codes], "category": ["tests"] * 3,
+                           "stratum": ["asserts", "asserts", "asserts"]})
+    res = scorer.t7_scores(export(rows), sample, n_boot=100)
+    assert res["asserting_confirmed"]["k"] == 1 and res["asserting_confirmed"]["n"] == 3
+    assert res["asserting_confirmed"]["label_only"]["k"] == 2

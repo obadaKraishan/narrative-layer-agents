@@ -40,6 +40,15 @@ thresholds:
   extractor_f1_threshold: 0.75  # set before validation was run
   min_actions_per_session: 3    # sessions below this are excluded
 
+matching:
+  # The primary omission matcher, set by a rule fixed before the human coding was scored: the model matcher (j1)
+  # if its action-level coverage F1 against the human gold (task T2) is at least j1_primary_f1, otherwise the rule
+  # bound (strict or lenient) with the higher F1, with the other bound reported beside it. The scorer
+  # (validation/03_score_human_coding.py) applies the rule and stops if this value disagrees with it.
+  # The model matcher's F1 was .505, so the primary is the lenient bound (F1 .370 against .369 for strict).
+  primary: lenient
+  j1_primary_f1: 0.70
+
 stats:
   alpha: 0.05
   ci_level: 0.95
