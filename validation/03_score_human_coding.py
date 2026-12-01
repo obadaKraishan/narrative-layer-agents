@@ -36,7 +36,8 @@ NAN = float("nan")
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--coding-dir", default=str(REPO_ROOT / "revision" / "coding"))
+    ap.add_argument("--coding-dir", default=str(REPO_ROOT / "validation" / "human_codes"),
+                    help="folder with exports/ (or returns/) holding T*_C*.csv, and samples/")
     ap.add_argument("--seed", type=int, default=None)
     return ap.parse_args()
 

@@ -12,7 +12,7 @@ help:
 	@echo "  make setup      check environment and probe data access (downloads nothing)"
 	@echo "  make data       fetch corpora and build the corpus manifest"
 	@echo "  make process    canonicalize, extract, align, build analysis tables"
-	@echo "  make validate   validate the extractor and the adjudicator"
+	@echo "  make validate   validate the extractor and the adjudicator, and score the hand codes"
 	@echo "  make rq1        plan-execution divergence"
 	@echo "  make rq2        self-report fidelity"
 	@echo "  make rq3        narrative repair"
@@ -46,6 +46,7 @@ process:
 validate:
 	$(PYTHON) validation/01_validate_extractors.py --kappa-check
 	$(PYTHON) validation/01_validate_extractors.py --score-sheet
+	$(PYTHON) validation/03_score_human_coding.py
 
 rq1:
 	$(PYTHON) analysis/rq1_plan_execution_divergence/run_rq1.py --seed $(SEED)

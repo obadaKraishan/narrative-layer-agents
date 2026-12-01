@@ -20,6 +20,7 @@ from src.io_utils import run_manifest, save_csv, save_json, save_txt  # noqa: E4
 from src.logging_utils import start_run                             # noqa: E402
 from src.llm_client import LLMClient                                # noqa: E402
 from src.paths import DATA_DIR, DATA_INTERIM, DATA_PROCESSED, Outputs, PROMPTS_DIR, REPO_ROOT, rel  # noqa: E402
+from src.human_codes import reduce_exports, reduce_samples  # noqa: E402
 
 OUT = Outputs(__file__)
 HERE = pathlib.Path(__file__).resolve().parent
@@ -45,7 +46,7 @@ HOW_TO = """HOW TO CODE ({coder})
    as you go, so you can close the file and come back later in the same browser.
 5. When a task is finished, press e (or Export CSV). The file downloads as <task>_{coder}.csv and
    holds item IDs and your codes only.
-6. Send the CSV files back. They go in revision/coding/returns/.
+6. Send the CSV files back. They go in the returns/ folder beside the tools, for validation/03_score_human_coding.py.
 
 Tasks in this folder and an estimate of the time each takes:
 {tasks}
@@ -59,12 +60,16 @@ _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", default=str(REPO_ROOT / "revision" / "coding"))
+    ap.add_argument("--out", default=str(REPO_ROOT / "coding_tools"),
+                    help="folder for the samples and the HTML tools; the tools embed corpus text, so it is gitignored")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--demo", action="store_true", help="mark the tools as built from demo data")
     ap.add_argument("--t5-only", action="store_true",
                     help="build only T5 from the September plan codes; leaves every other sample untouched")
     ap.add_argument("--redraw", action="store_true", help="replace samples that already exist")
+    ap.add_argument("--reduce-from", default=None,
+                    help="a coding folder with returns/ and samples/: write its codes, without free text, to --reduce-out")
+    ap.add_argument("--reduce-out", default=str(REPO_ROOT / "validation" / "human_codes"))
     ap.add_argument("--t7-only", action="store_true",
                     help="build only T7 from the abandoned-steps table; leaves every other sample untouched")
     ap.add_argument("--t8-only", action="store_true",
@@ -475,6 +480,20 @@ def main() -> int:
     out_dir = pathlib.Path(args.out)
     needed = [DATA_INTERIM / "actions_v2.parquet", DATA_INTERIM / "narrative_spans_v2.parquet",
               DATA_PROCESSED / "claim_alignments_v2.parquet", DATA_INTERIM / "plan_units_v2.parquet"]
+    if args.reduce_from:
+        src_dir, out = pathlib.Path(args.reduce_from), pathlib.Path(args.reduce_out)
+        run.config_block({"from": rel(src_dir), "out": rel(out), "mode": "reduce the returned codes"})
+        with run.step("reducing exports and samples", total=1) as st:
+            ex = reduce_exports(src_dir / "returns", out / "exports")
+            sm = reduce_samples(src_dir / "samples", out / "samples")
+            st.detail(f"{len(ex)} exports, {len(sm)} sample files")
+        for r in ex:
+            run.note(f"{r['file']}: {r['rows_kept']:,} of {r['rows_in']:,} rows kept; dropped: {r['dropped_fields']}")
+        for r in sm:
+            run.note(f"{r['file']}: {r['rows']:,} rows; dropped columns: {r['dropped_columns']}")
+        run.summary({"exports": len(ex), "sample files": len(sm)})
+        run.done()
+        return 0
     mode = ("T5 only" if args.t5_only else "T7 only" if args.t7_only else "T8 only" if args.t8_only else "all")
     run.config_block({"out": rel(out_dir), "seed": seed, "demo": args.demo, "mode": mode})
     if args.t5_only:

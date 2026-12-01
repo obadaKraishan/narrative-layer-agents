@@ -39,3 +39,6 @@ Thumbs.db
 
 # --- revision working files, never committed --------------------------------
 revision/
+
+# --- coding tools: the HTML files embed corpus text -------------------------------
+coding_tools/
