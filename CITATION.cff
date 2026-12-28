@@ -2,10 +2,17 @@ cff-version: 1.2.0
 title: >-
   Plans They Abandon, Reports They Author: The Narrative Layer of
   Autonomous Agents (analysis code)
-message: "Anonymised for review. Citation details will be added on acceptance."
+message: "If you use this code, please cite the paper below."
 type: software
 authors:
-  - name: "Anonymous Author(s)"
+  - given-names: Obada
+    family-names: Kraishan
+    affiliation: Texas Tech University
+    orcid: "https://orcid.org/0009-0007-7180-8620"
+  - given-names: Kulsawasd
+    family-names: Jitkajornwanich
+    affiliation: Texas Tech University
+    orcid: "https://orcid.org/0000-0002-6926-7577"
 license: MIT
 version: 1.0.0
 keywords:
@@ -21,3 +28,21 @@ abstract: >-
   to the tool calls they execute. Measures omission, recoverability, and
   narrative repair on a public corpus of real developer sessions. No human
   participants.
+preferred-citation:
+  type: conference-paper
+  title: >-
+    Plans They Abandon, Reports They Author: The Narrative Layer of
+    Autonomous Agents
+  authors:
+    - given-names: Obada
+      family-names: Kraishan
+      affiliation: Texas Tech University
+      orcid: "https://orcid.org/0009-0007-7180-8620"
+    - given-names: Kulsawasd
+      family-names: Jitkajornwanich
+      affiliation: Texas Tech University
+      orcid: "https://orcid.org/0000-0002-6926-7577"
+  conference:
+    name: "CHI '27"
+  year: 2027
+  doi: 10.1145/3856830.3877039
