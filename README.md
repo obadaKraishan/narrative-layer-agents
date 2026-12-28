@@ -1,9 +1,7 @@
 # Plans They Abandon, Reports They Author
 
-Analysis code for the CHI 2027 submission *Plans They Abandon, Reports They
+Analysis code for the CHI 2027 paper *Plans They Abandon, Reports They
 Author: The Narrative Layer of Autonomous Agents*.
-
-Anonymised for review.
 
 The study compares three records that a coding-agent session leaves behind:
 the plan the agent states, the log of tool calls it executes, and the report
@@ -367,3 +365,10 @@ ruled out after inspection:
 ## Licence
 
 MIT for the code. Each corpus keeps its own licence.
+
+## Citation
+
+Obada Kraishan and Kulsawasd Jitkajornwanich. 2027. *Plans They Abandon,
+Reports They Author: The Narrative Layer of Autonomous Agents.* In Proceedings
+of the 2027 CHI Conference on Human Factors in Computing Systems (CHI '27).
+ACM. https://doi.org/10.1145/3856830.3877039

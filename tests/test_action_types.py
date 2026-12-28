@@ -178,7 +178,7 @@ def test_action_tokens_include_path_segments():
 
 
 @pytest.mark.parametrize("cmd,expected", [
-    ("pnpm --filter @x/nimbus test", "exec.test"), ("pnpm --filter api test -- --testPathPattern=a.spec", "exec.test"),
+    ("pnpm --filter @x/web test", "exec.test"), ("pnpm --filter api test -- --testPathPattern=a.spec", "exec.test"),
     ("mise run test", "exec.test"), ("mise test", "exec.test"), ("mise run test:ci 2>&1", "exec.test"),
     ("npx nx test web", "exec.test"), ("doppler run --config ci -- turbo run lint check-types test build", "exec.test"),
     ("make check", "exec.test"), ("uv run python -m pytest -q", "exec.test"), ("yarn workspace @x/y test", "exec.test"),
